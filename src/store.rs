@@ -168,9 +168,6 @@ impl Store {
     }
 
     pub fn update_project(&self, input: UpdateProject) -> StoreResult<Project> {
-        if let Some(description) = &input.description {
-            required(description, "description")?;
-        }
         let mut connection = self.connect()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut project = transaction
@@ -187,9 +184,21 @@ impl Store {
             input.expected_revision,
             project.revision,
         )?;
+        for edit in &input.text_edits {
+            match edit.field {
+                ProjectTextField::Description => apply_text_edit(
+                    Some(&mut project.description),
+                    input.description.is_some(),
+                    &edit.old_text,
+                    &edit.new_text,
+                    "description",
+                )?,
+            }
+        }
         if let Some(description) = input.description {
             project.description = description;
         }
+        required(&project.description, "description")?;
         if let Some(ids) = input.promoted_decision_ids {
             replace_promoted_decisions(&transaction, &project.id, &ids)?;
         }
@@ -419,6 +428,57 @@ impl Store {
         ensure_project(&transaction, &input.project_id)?;
         let mut task = task_by_id(&transaction, &input.project_id, input.task_id)?;
         check_revision("task", task.id, input.expected_revision, task.revision)?;
+        for edit in &input.text_edits {
+            let (value, replacement_supplied, field) = match edit.field {
+                TaskTextField::Title => (Some(&mut task.title), input.title.is_some(), "title"),
+                TaskTextField::ProblemOrGoal => (
+                    Some(&mut task.problem_or_goal),
+                    input.problem_or_goal.is_some(),
+                    "problem_or_goal",
+                ),
+                TaskTextField::Design => (Some(&mut task.design), input.design.is_some(), "design"),
+                TaskTextField::AlternativesRejected => (
+                    task.alternatives_rejected.as_mut(),
+                    input.alternatives_rejected.is_some(),
+                    "alternatives_rejected",
+                ),
+                TaskTextField::Progress => {
+                    (task.progress.as_mut(), input.progress.is_some(), "progress")
+                }
+                TaskTextField::TriggerEvent => (
+                    task.trigger_event.as_mut(),
+                    input.trigger_event.is_some(),
+                    "trigger_event",
+                ),
+            };
+            apply_text_edit(
+                value,
+                replacement_supplied,
+                &edit.old_text,
+                &edit.new_text,
+                field,
+            )?;
+        }
+        if input.acceptance_criteria.is_some() && !input.acceptance_criteria_edits.is_empty() {
+            return invalid(
+                "cannot combine acceptance_criteria replacement with acceptance_criteria_edits",
+            );
+        }
+        for edit in &input.acceptance_criteria_edits {
+            let criterion = task.acceptance_criteria.get_mut(edit.index).ok_or_else(|| {
+                StoreError::Validation(format!(
+                    "acceptance_criteria_edits index {} does not identify an existing criterion",
+                    edit.index
+                ))
+            })?;
+            apply_text_edit(
+                Some(criterion),
+                false,
+                &edit.old_text,
+                &edit.new_text,
+                &format!("acceptance_criteria[{}]", edit.index),
+            )?;
+        }
         if let Some(parent_task_id) = input.parent_task_id {
             validate_parent(
                 &transaction,
@@ -757,6 +817,34 @@ impl Store {
             input.expected_revision,
             source.revision,
         )?;
+        for edit in &input.text_edits {
+            let (value, replacement_supplied, field) = match edit.field {
+                SourceTextField::Name => (Some(&mut source.name), input.name.is_some(), "name"),
+                SourceTextField::Description => (
+                    Some(&mut source.description),
+                    input.description.is_some(),
+                    "description",
+                ),
+                SourceTextField::Content => {
+                    (source.content.as_mut(), input.content.is_some(), "content")
+                }
+                SourceTextField::Locator => {
+                    (source.locator.as_mut(), input.locator.is_some(), "locator")
+                }
+                SourceTextField::ActionInstruction => (
+                    source.action.as_mut().map(|action| &mut action.instruction),
+                    input.action.is_some(),
+                    "action_instruction",
+                ),
+            };
+            apply_text_edit(
+                value,
+                replacement_supplied,
+                &edit.old_text,
+                &edit.new_text,
+                field,
+            )?;
+        }
         if let Some(value) = input.name {
             source.name = value;
         }
@@ -891,6 +979,41 @@ fn required(value: &str, field: &str) -> StoreResult<()> {
     } else {
         Ok(())
     }
+}
+
+fn apply_text_edit(
+    value: Option<&mut String>,
+    replacement_supplied: bool,
+    old_text: &str,
+    new_text: &str,
+    field: &str,
+) -> StoreResult<()> {
+    if replacement_supplied {
+        return invalid(format!(
+            "cannot combine {field} replacement with text edits for that field"
+        ));
+    }
+    if old_text.is_empty() {
+        return invalid(format!("{field} edit old_text must not be empty"));
+    }
+    let value = value.ok_or_else(|| {
+        StoreError::Validation(format!(
+            "{field} edit requires existing text; use a replacement to initialize it"
+        ))
+    })?;
+    let start = value.find(old_text).ok_or_else(|| {
+        StoreError::Validation(format!(
+            "{field} edit old_text did not match; reread before retrying"
+        ))
+    })?;
+    // Comparing the first and last positions catches overlapping occurrences too.
+    if value.rfind(old_text) != Some(start) {
+        return invalid(format!(
+            "{field} edit old_text matches more than once; include more context"
+        ));
+    }
+    value.replace_range(start..start + old_text.len(), new_text);
+    Ok(())
 }
 
 fn validate_brief(title: &str, goal: &str, design: &str, criteria: &[String]) -> StoreResult<()> {

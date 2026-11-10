@@ -24,6 +24,55 @@ where
     T::deserialize(deserializer).map(Some)
 }
 
+/// A compact, exact before/after snippet for review in tool-call arguments.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TextEdit<Field> {
+    pub field: Field,
+    /// Nonempty literal text that must occur exactly once in the target at this step.
+    pub old_text: String,
+    /// Literal replacement; may be empty. No whitespace or newline normalization.
+    pub new_text: String,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectTextField {
+    Description,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskTextField {
+    Title,
+    ProblemOrGoal,
+    Design,
+    AlternativesRejected,
+    Progress,
+    TriggerEvent,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SourceTextField {
+    Name,
+    Description,
+    Content,
+    Locator,
+    ActionInstruction,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AcceptanceCriterionEdit {
+    /// Zero-based index of an existing criterion. Use acceptance_criteria to change list structure.
+    pub index: usize,
+    /// Nonempty literal text that must occur exactly once in this criterion at this step.
+    pub old_text: String,
+    /// Literal replacement; may be empty, provided the resulting criterion is nonblank.
+    pub new_text: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct Topic {
     pub id: Id,
@@ -61,6 +110,10 @@ pub struct UpdateProject {
     /// Existing project ID from list_projects. Scope is not authorization or a work claim.
     pub project_id: Id,
     pub expected_revision: i64,
+    /// Ordered exact snippet edits. Prefer for small changes; do not also replace the edited field.
+    /// Omitted/[]: no edits. Null is invalid. Every edit must match uniquely; all changes are atomic.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub text_edits: Vec<TextEdit<ProjectTextField>>,
     /// Optional nonblank replacement description. Omission preserves; null is invalid.
     #[serde(
         default,
@@ -425,6 +478,14 @@ pub struct UpdateTask {
     pub project_id: Id,
     pub task_id: Id,
     pub expected_revision: i64,
+    /// Ordered exact snippet edits. Prefer for small changes; do not also replace the edited field.
+    /// Omitted/[]: no edits. Null is invalid. Nullable targets must already contain text.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub text_edits: Vec<TextEdit<TaskTextField>>,
+    /// Ordered exact edits within existing criteria; cannot accompany an acceptance_criteria replacement.
+    /// Omitted/[]: no edits. Null is invalid. All edits and other changes commit atomically.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub acceptance_criteria_edits: Vec<AcceptanceCriterionEdit>,
     /// Omitted: preserve. Array: replace; [] clears. Null and blank names are invalid.
     #[serde(
         default,
@@ -522,6 +583,11 @@ pub struct UpdateSource {
     pub project_id: Id,
     pub source_id: Id,
     pub expected_revision: i64,
+    /// Ordered exact snippet edits. Prefer for small changes; do not also replace the edited field.
+    /// action_instruction edits action.instruction and conflicts with any supplied action patch.
+    /// Omitted/[]: no edits. Null is invalid. Nullable targets must already contain text.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub text_edits: Vec<TextEdit<SourceTextField>>,
     /// Omitted: preserve. Array: replace; [] clears. Null and blank names are invalid.
     #[serde(
         default,

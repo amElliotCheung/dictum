@@ -261,7 +261,8 @@ fn mixed_dependency_cycles_and_invalid_links_roll_back_the_entire_write() {
             .update_task(task_patch(
                 &first,
                 json!({
-                    "title": "Must not be saved",
+                    "text_edits": [{"field": "title", "old_text": "First", "new_text": "Must not be saved"}],
+                    "topics": ["Must not be created"],
                     "completion_task_ids": [second.id]
                 })
             ))
@@ -312,7 +313,12 @@ fn task_updates_distinguish_omission_null_empty_lists_and_stale_revisions() {
     let (_directory, store) = database();
     let source = inline(&store, "Reference", "Full reference.", "when_relevant");
     let mut brief = task_input("Maintain execution state");
+    brief["design"] = json!("# Design\n原始 🦀\naaa\nKeep trailing text.  ");
     brief["alternatives_rejected"] = json!("A distributed database is unnecessary for the MVP.");
+    brief["acceptance_criteria"] = json!([
+        "The behavior is covered by a passing integration test.",
+        "The behavior is covered by a passing integration test."
+    ]);
     brief["context_source_ids"] = json!([source.id]);
     let original = store.create_task(input(brief)).unwrap();
     let current = store
@@ -331,21 +337,166 @@ fn task_updates_distinguish_omission_null_empty_lists_and_stale_revisions() {
             .update_task(task_patch(&original, json!({"title": "Stale write"})))
             .is_err()
     );
-    let cleared = store
+    let edited = store
         .update_task(task_patch(
             &current,
             json!({
+                "text_edits": [
+                    {"field": "title", "old_text": "Maintain", "new_text": "Maintain 🦀"},
+                    {"field": "title", "old_text": "Maintain 🦀", "new_text": "Preserve"},
+                    {"field": "problem_or_goal", "old_text": "durable", "new_text": "reviewable"},
+                    {"field": "design", "old_text": "原始 🦀\n", "new_text": "新しい 🦀\n"},
+                    {"field": "design", "old_text": "  ", "new_text": "\n"},
+                    {"field": "alternatives_rejected", "old_text": "distributed", "new_text": "remote"},
+                    {"field": "progress", "old_text": "implemented.", "new_text": "verified."}
+                ],
+                "acceptance_criteria_edits": [
+                    {"index": 1, "old_text": "integration test", "new_text": "MCP test"},
+                    {"index": 1, "old_text": "MCP test", "new_text": "MCP integration test"}
+                ]
+            }),
+        ))
+        .unwrap();
+    assert_eq!(edited.title, "Preserve execution state");
+    assert_eq!(
+        edited.problem_or_goal,
+        "A new agent needs a reviewable execution brief."
+    );
+    assert_eq!(
+        edited.design,
+        "# Design\n新しい 🦀\naaa\nKeep trailing text.\n"
+    );
+    assert_eq!(
+        edited.alternatives_rejected.as_deref(),
+        Some("A remote database is unnecessary for the MVP.")
+    );
+    assert_eq!(
+        edited.progress.as_deref(),
+        Some("The persistence layer is verified.")
+    );
+    assert_eq!(
+        edited.acceptance_criteria[0],
+        original.acceptance_criteria[0]
+    );
+    assert_eq!(
+        edited.acceptance_criteria[1],
+        "The behavior is covered by a passing MCP integration test."
+    );
+    assert_eq!(edited.context_source_ids, original.context_source_ids);
+    assert_eq!(edited.created_at, original.created_at);
+    assert_eq!(edited.revision, current.revision + 1);
+    let edited: Task = store.call("update_task", json!({
+        "task_id": edited.id, "expected_revision": edited.revision,
+        "title": null, "acceptance_criteria": null,
+        "text_edits": [{"field": "title", "old_text": "execution", "new_text": "durable"}],
+        "acceptance_criteria_edits": [{"index": 1, "old_text": "MCP integration test", "new_text": "MCP stdio test"}]
+    })).unwrap();
+    assert_eq!(edited.title, "Preserve durable state");
+    assert_eq!(
+        edited.acceptance_criteria[1],
+        "The behavior is covered by a passing MCP stdio test."
+    );
+    assert_eq!(edited.revision, current.revision + 2);
+
+    let before: Value = store
+        .call("get_context", json!({"task_id": edited.id}))
+        .unwrap();
+    for patch in [
+        json!({"text_edits": null}),
+        json!({"text_edits": [{"field": "status", "old_text": "todo", "new_text": "done"}]}),
+        json!({"text_edits": [{"field": "title", "old_text": "", "new_text": "insert"}]}),
+        json!({"text_edits": [{"field": "title", "old_text": "missing", "new_text": "replacement"}]}),
+        json!({"text_edits": [{"field": "design", "old_text": "aa", "new_text": "overlapping matches"}]}),
+        json!({"text_edits": [{"field": "title", "old_text": "Preserve", "new_text": "Lost", "replace_all": true}]}),
+        json!({"text_edits": [{"field": "title", "new_text": "Lost"}]}),
+        json!({"text_edits": [{"field": "title", "old_text": "Preserve", "new_text": null}]}),
+        json!({"title": "Full replacement", "text_edits": [{"field": "title", "old_text": "Preserve", "new_text": "Lost"}]}),
+        json!({"progress": null, "text_edits": [{"field": "progress", "old_text": "verified", "new_text": "lost"}]}),
+        json!({"text_edits": [{"field": "trigger_event", "old_text": "missing", "new_text": "event"}]}),
+        json!({"text_edits": [{"field": "title", "old_text": "Preserve durable state", "new_text": ""}]}),
+        json!({"text_edits": [
+            {"field": "title", "old_text": "Preserve", "new_text": "Lost"},
+            {"field": "design", "old_text": "not present", "new_text": "fail later"}
+        ]}),
+        json!({"acceptance_criteria_edits": null}),
+        json!({"acceptance_criteria_edits": [{"index": 2, "old_text": "behavior", "new_text": "result"}]}),
+        json!({"acceptance_criteria_edits": [{"index": -1, "old_text": "behavior", "new_text": "result"}]}),
+        json!({"acceptance_criteria_edits": [{"index": "1", "old_text": "behavior", "new_text": "result"}]}),
+        json!({"acceptance_criteria_edits": [{"index": 0, "old_text": "", "new_text": "insert"}]}),
+        json!({"acceptance_criteria_edits": [{"index": 0, "old_text": "e", "new_text": "ambiguous"}]}),
+        json!({"acceptance_criteria_edits": [{"index": 0, "old_text": "The behavior is covered by a passing integration test.", "new_text": " \n"}]}),
+        json!({"acceptance_criteria_edits": [{"index": 0, "old_text": "behavior", "new_text": "result", "field": "design"}]}),
+        json!({"acceptance_criteria": ["Full replacement"], "acceptance_criteria_edits": [{"index": 0, "old_text": "behavior", "new_text": "result"}]}),
+    ] {
+        let mut request = json!({
+            "task_id": edited.id, "expected_revision": edited.revision,
+            "topics": ["Rejected snippet topic"], "context_source_ids": []
+        });
+        request
+            .as_object_mut()
+            .unwrap()
+            .extend(patch.as_object().unwrap().clone());
+        assert!(
+            store.call::<Value>("update_task", request.clone()).is_err(),
+            "accepted {request}"
+        );
+        assert_eq!(
+            store
+                .call::<Value>("get_context", json!({"task_id": edited.id}))
+                .unwrap(),
+            before
+        );
+    }
+    let stale = store
+        .call::<Value>(
+            "update_task",
+            json!({
+                "task_id": edited.id, "expected_revision": current.revision,
+                "text_edits": [{"field": "title", "old_text": "missing", "new_text": "Never saved"}]
+            }),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(
+        stale.contains("revision conflict"),
+        "unexpected error: {stale}"
+    );
+    assert_eq!(
+        store
+            .call::<Value>("get_context", json!({"task_id": edited.id}))
+            .unwrap(),
+        before
+    );
+
+    let cleared = store
+        .update_task(task_patch(
+            &edited,
+            json!({
                 "alternatives_rejected": null,
                 "progress": null,
-                "context_source_ids": []
+                "context_source_ids": [],
+                "text_edits": [],
+                "acceptance_criteria_edits": []
             }),
         ))
         .unwrap();
     assert!(cleared.alternatives_rejected.is_none());
     assert!(cleared.progress.is_none());
     assert!(cleared.context_source_ids.is_empty());
-    assert_eq!(cleared.title, original.title);
-    assert_eq!(cleared.revision, current.revision + 1);
+    assert_eq!(cleared.title, edited.title);
+    assert_eq!(cleared.revision, edited.revision + 1);
+    assert!(store.call::<Value>("update_task", json!({
+        "task_id": cleared.id, "expected_revision": cleared.revision,
+        "text_edits": [{"field": "progress", "old_text": "verified", "new_text": "restored"}]
+    })).is_err());
+    let mut recurring_brief = task_input("Recurring review");
+    recurring_brief["kind"] = json!("recurring");
+    recurring_brief["trigger_event"] = json!("release published");
+    let recurring = store.create_task(input(recurring_brief)).unwrap();
+    let recurring = store.update_task(task_patch(&recurring, json!({
+        "text_edits": [{"field": "trigger_event", "old_text": "published", "new_text": "verified"}]
+    }))).unwrap();
+    assert_eq!(recurring.trigger_event.as_deref(), Some("release verified"));
 }
 
 #[test]
@@ -446,8 +597,16 @@ fn source_action_updates_preserve_omissions_clear_null_and_reject_invalid_defini
     let (_directory, store) = database();
     let initial = external(&store, "Editable source");
     let metadata = store.update_source(source_patch(&initial, json!({
-        "name": "Renamed source", "description": "A clearer explanation.", "context_policy": "always"
+        "text_edits": [
+            {"field": "name", "old_text": "Editable", "new_text": "Renamed"},
+            {"field": "description", "old_text": "Daily discussion", "new_text": "Daily 项目 discussion"}
+        ], "context_policy": "always"
     }))).unwrap();
+    assert_eq!(metadata.name, "Renamed source");
+    assert_eq!(
+        metadata.description,
+        "Daily 项目 discussion of project requirements."
+    );
     assert_eq!(metadata.action, initial.action);
     assert_eq!(metadata.created_at, initial.created_at);
     assert_eq!(metadata.revision, initial.revision + 1);
@@ -455,16 +614,20 @@ fn source_action_updates_preserve_omissions_clear_null_and_reject_invalid_defini
         .update_source(source_patch(
             &metadata,
             json!({
-                "locator": "slack://workspace/other-channel"
+                "text_edits": [{"field": "locator", "old_text": "/channel", "new_text": "/other-channel"}]
             }),
         ))
         .unwrap();
+    assert_eq!(
+        retargeted.locator.as_deref(),
+        Some("slack://workspace/other-channel")
+    );
     assert_eq!(retargeted.action, initial.action);
     let changed = store
         .update_source(source_patch(
             &retargeted,
             json!({
-                "action": {"instruction": "Read current security changes."}
+                "text_edits": [{"field": "action_instruction", "old_text": "project-relevant messages", "new_text": "security changes"}]
             }),
         ))
         .unwrap();
@@ -531,11 +694,61 @@ fn source_action_updates_preserve_omissions_clear_null_and_reject_invalid_defini
             .call::<Value>("list_sources", json!({"action_due": true}))
             .is_err()
     );
+    let before_context: Value = store.call("get_context", json!({})).unwrap();
+    for patch in [
+        json!({"text_edits": null}),
+        json!({"text_edits": [{"field": "action", "old_text": "Read", "new_text": "Inspect"}]}),
+        json!({"text_edits": [{"field": "description", "old_text": "", "new_text": "insert"}]}),
+        json!({"text_edits": [{"field": "description", "old_text": "missing", "new_text": "replacement"}]}),
+        json!({"text_edits": [{"field": "description", "old_text": "i", "new_text": "ambiguous"}]}),
+        json!({"text_edits": [{"field": "name", "old_text": "Renamed", "new_text": "Lost", "extra": true}]}),
+        json!({"text_edits": [{"field": "name", "old_text": "Renamed", "new_text": null}]}),
+        json!({"name": "Full replacement", "text_edits": [{"field": "name", "old_text": "Renamed", "new_text": "Lost"}]}),
+        json!({"action": null, "text_edits": [{"field": "action_instruction", "old_text": "Read", "new_text": "Inspect"}]}),
+        json!({"action": {"instruction": "Full replacement"}, "text_edits": [{"field": "action_instruction", "old_text": "Read", "new_text": "Inspect"}]}),
+        json!({"text_edits": [{"field": "content", "old_text": "missing", "new_text": "replacement"}]}),
+        json!({"locator": null, "text_edits": [{"field": "locator", "old_text": "other-channel", "new_text": "lost"}]}),
+        json!({"text_edits": [{"field": "action_instruction", "old_text": "Read current security changes.", "new_text": " \n"}]}),
+        json!({"text_edits": [{"field": "locator", "old_text": "slack://workspace/other-channel", "new_text": ""}]}),
+        json!({"text_edits": [
+            {"field": "name", "old_text": "Renamed", "new_text": "Lost"},
+            {"field": "description", "old_text": "missing", "new_text": "fail later"}
+        ]}),
+    ] {
+        let mut request = json!({
+            "source_id": changed.id, "expected_revision": changed.revision,
+            "topics": ["Rejected source snippet topic"]
+        });
+        request
+            .as_object_mut()
+            .unwrap()
+            .extend(patch.as_object().unwrap().clone());
+        assert!(
+            store
+                .call::<Value>("update_source", request.clone())
+                .is_err(),
+            "accepted {request}"
+        );
+        assert_eq!(
+            store
+                .call::<Value>("get_source", json!({"source_id": changed.id}))
+                .unwrap(),
+            before
+        );
+        assert_eq!(
+            store.call::<Value>("get_context", json!({})).unwrap(),
+            before_context
+        );
+    }
     let cleared = store
         .update_source(source_patch(&changed, json!({"action": null})))
         .unwrap();
     assert!(cleared.action.is_none());
     assert_eq!(cleared.revision, changed.revision + 1);
+    assert!(store.call::<Value>("update_source", json!({
+        "source_id": cleared.id, "expected_revision": cleared.revision,
+        "text_edits": [{"field": "action_instruction", "old_text": "Read", "new_text": "Inspect"}]
+    })).is_err());
     let descriptors = store.list_sources(input(json!({}))).unwrap();
     assert!(!descriptors[0].has_action);
     let recreated = store
@@ -579,24 +792,38 @@ fn source_representation_switches_are_atomic_and_inline_edits_preserve_actions()
     let source = store
         .update_source(source_patch(
             &source,
-            json!({"locator": null, "content": "# Inline document\nFull content."}),
+            json!({"locator": null, "content": "# Inline document\n完整 🦀 content.\nKeep this tail."}),
         ))
         .unwrap();
     assert!(source.locator.is_none());
     assert_eq!(
         source.content.as_deref(),
-        Some("# Inline document\nFull content.")
+        Some("# Inline document\n完整 🦀 content.\nKeep this tail.")
     );
     let source = store
         .update_source(source_patch(
             &source,
-            json!({"content": "# Updated document\nNew content."}),
+            json!({"text_edits": [
+                {"field": "content", "old_text": "完整 🦀", "new_text": "Updated 🦀"},
+                {"field": "content", "old_text": "Updated 🦀 content.\n", "new_text": "New content.\n"},
+                {"field": "content", "old_text": " this", "new_text": ""}
+            ]}),
         ))
         .unwrap();
+    assert_eq!(
+        source.content.as_deref(),
+        Some("# Inline document\nNew content.\nKeep tail.")
+    );
     assert_eq!(
         source.action.as_ref().unwrap().instruction,
         "Read current project-relevant messages."
     );
+    assert!(store.call::<Value>("update_source", json!({
+        "source_id": source.id, "expected_revision": source.revision,
+        "locator": "https://example.test/conflict",
+        "text_edits": [{"field": "content", "old_text": "New", "new_text": "Must roll back"}]
+    })).is_err());
+    assert_eq!(store.get_source(source.id).unwrap().content, source.content);
 }
 
 #[test]
@@ -717,7 +944,7 @@ fn mutable_records_persist_and_revisions_coordinate_separate_processes() {
         .update_source(source_patch(
             &source,
             json!({
-                "action": {"instruction": "Read the current release discussion."}
+                "text_edits": [{"field": "action_instruction", "old_text": "current project-relevant messages", "new_text": "the current release discussion"}]
             }),
         ))
         .unwrap();
@@ -734,7 +961,11 @@ fn mutable_records_persist_and_revisions_coordinate_separate_processes() {
     let changed = second_store
         .update_task(task_patch(
             &task,
-            json!({"progress": "Work survived reconnect."}),
+            json!({
+                "progress": "Work survived reconnect.",
+                "text_edits": [{"field": "title", "old_text": "Persistent", "new_text": "Updated persistent"}],
+                "acceptance_criteria_edits": [{"index": 0, "old_text": "passing integration test", "new_text": "passing MCP test"}]
+            }),
         ))
         .unwrap();
     assert!(
@@ -746,7 +977,10 @@ fn mutable_records_persist_and_revisions_coordinate_separate_processes() {
     drop(second_store);
     let reopened = Project::open(directory.path().join("project.sqlite3")).unwrap();
     let context = reopened.get_context(task.id).unwrap();
-    assert_eq!(context.task.progress, changed.progress);
+    assert_eq!(
+        serde_json::to_value(&context.task).unwrap(),
+        serde_json::to_value(&changed).unwrap()
+    );
     assert_eq!(context.sources.len(), 1);
     assert_eq!(context.sources[0].action, source.action);
     assert_eq!(context.sources[0].revision, source.revision);

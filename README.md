@@ -120,6 +120,65 @@ applies to all guidance and record fields, including Source descriptions and
 action instructions: retain only what later humans or agents need to understand,
 decide, act or verify.
 
+## Make small text updates
+
+`update_project`, `update_task`, and `update_source` accept `text_edits` so an
+approval request can show the exact old and new snippets without repeating a
+whole document. The client controls how approval arguments appear; native
+colored diff rendering is not guaranteed.
+
+```json
+{
+  "project_id": "PROJECT_ID",
+  "task_id": "TASK_ID",
+  "expected_revision": 3,
+  "text_edits": [
+    {
+      "field": "design",
+      "old_text": "Retry twice.",
+      "new_text": "Retry three times."
+    }
+  ],
+  "acceptance_criteria_edits": [
+    {
+      "index": 0,
+      "old_text": "two attempts",
+      "new_text": "three attempts"
+    }
+  ]
+}
+```
+
+Each tool accepts these `text_edits.field` values:
+
+| Tool | Fields |
+| --- | --- |
+| `update_project` | `description` |
+| `update_task` | `title`, `problem_or_goal`, `design`, `alternatives_rejected`, `progress`, `trigger_event` |
+| `update_source` | `name`, `description`, `content`, `locator`, `action_instruction` |
+
+`action_instruction` edits an existing Source action's instruction.
+`acceptance_criteria_edits` is task-only; each zero-based `index` addresses an
+existing criterion. Use a full `acceptance_criteria` replacement to add, remove,
+or reorder criteria.
+
+Edits apply in array order. Each `old_text` must be nonempty and match exactly
+once in its target at that step, including overlapping occurrences; include more
+context when a snippet repeats. Matching preserves whitespace, newlines, and Unicode
+exactly. `new_text` may be empty, subject to the existing field validation.
+Nullable targets must already contain text; use a full replacement to initialize
+or clear them. Omitting an edit array or passing `[]` makes no text changes;
+explicit null is rejected.
+
+A field cannot receive both a full replacement and a text edit in one call,
+including explicit null for nullable fields. An `action` replacement conflicts with
+`action_instruction` edits, and an `acceptance_criteria` replacement conflicts
+with any criterion edits. Other field and relationship updates can accompany
+edits. All changes validate and commit atomically under `expected_revision`;
+failed matches, validation errors, or revision conflicts leave everything
+unchanged. Accepted updates retain the existing revision and timestamp behavior,
+including updates with empty edit arrays.
+
 ## Read project or task context
 
 Call `get_context` with only `project_id` to orient yourself before selecting or
@@ -237,12 +296,13 @@ call `update_project` with that revision and optional replacements:
 The tool returns the updated project, increments `revision`, and sets server UTC
 `updated_at`. New projects start at revision 1 with matching `created_at` and
 `updated_at`. Each accepted update increments revision, including identical values
-or an update with both optional fields omitted. Omitted fields preserve their
+or an update with optional fields omitted. Omitted fields preserve their
 values; descriptions must be nonblank when supplied. `promoted_decision_ids`
 replaces the ordered references, `[]` clears them, and null values and unknown
 fields are rejected. References must identify decisions in this project;
 duplicate references to the same decision chain retain the first supplied ID and
-position. Description and references are validated and written atomically.
+position. Description, text edits, and references are validated and written
+atomically.
 The project ID, name and creation time are preserved. On a revision conflict,
 reread with `list_projects` and reassess the edit before retrying.
 

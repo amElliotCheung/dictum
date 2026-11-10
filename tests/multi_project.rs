@@ -144,7 +144,7 @@ fn project_description_edits_preserve_identity_context_and_restart_state() {
     let original = call(
         &client,
         "create_project",
-        json!({"name": "Same name", "description": "Original compiler purpose"}),
+        json!({"name": "Same name", "description": "# Original purpose\n\n支持阅读 and preserve exact text.  "}),
     );
     let other = call(
         &client,
@@ -194,7 +194,10 @@ fn project_description_edits_preserve_identity_context_and_restart_state() {
     let updated = call(
         &client,
         "update_project",
-        json!({"project_id": scope, "expected_revision": original["revision"], "description": description}),
+        json!({"project_id": scope, "expected_revision": original["revision"], "text_edits": [
+            {"field": "description", "old_text": "Original", "new_text": "Revised"},
+            {"field": "description", "old_text": "阅读", "new_text": "协作"}
+        ]}),
     );
     let after = Utc::now();
     assert_eq!(updated["description"], description);
@@ -229,7 +232,7 @@ fn project_description_edits_preserve_identity_context_and_restart_state() {
         call(
             &client,
             "list_projects",
-            json!({"query": "ORIGINAL COMPILER"})
+            json!({"query": "ORIGINAL PURPOSE"})
         )["projects"],
         json!([])
     );
@@ -244,7 +247,7 @@ fn project_description_edits_preserve_identity_context_and_restart_state() {
     let same_text = call(
         &client,
         "update_project",
-        json!({"project_id": scope, "expected_revision": updated["revision"], "description": description}),
+        json!({"project_id": scope, "expected_revision": updated["revision"], "text_edits": []}),
     );
     assert_eq!(same_text["revision"], 3);
     assert_eq!(same_text["description"], description);
@@ -302,9 +305,43 @@ fn invalid_project_edits_do_not_mutate_durable_records() {
         input[field] = json!("Replacement");
         rejected_without_mutation(&client, &database, "update_project", input);
     }
+    for patch in [
+        json!({"text_edits": null}),
+        json!({"text_edits": [{"field": "name", "old_text": "Test", "new_text": "Renamed"}]}),
+        json!({"text_edits": [{"field": "description", "old_text": "", "new_text": "insert"}]}),
+        json!({"text_edits": [{"field": "description", "old_text": "absent", "new_text": "replacement"}]}),
+        json!({"text_edits": [{"field": "description", "old_text": "e", "new_text": "ambiguous"}]}),
+        json!({"text_edits": [{"field": "description", "old_text": "workspace", "new_text": "replacement", "extra": true}]}),
+        json!({"text_edits": [{"field": "description", "old_text": null, "new_text": "replacement"}]}),
+        json!({"text_edits": [{"field": "description", "old_text": "workspace"}]}),
+        json!({"text_edits": [{"field": "description", "old_text": "End-to-end test workspace", "new_text": " \n"}]}),
+        json!({"description": "Full replacement", "text_edits": [{"field": "description", "old_text": "workspace", "new_text": "replacement"}]}),
+        json!({"text_edits": [
+            {"field": "description", "old_text": "workspace", "new_text": "must roll back"},
+            {"field": "description", "old_text": "absent", "new_text": "fail later"}
+        ]}),
+        json!({"text_edits": [{"field": "description", "old_text": "workspace", "new_text": "must roll back"}], "promoted_decision_ids": ["ffffffff-ffff-7fff-bfff-ffffffffffff"]}),
+    ] {
+        let mut input = json!({"project_id": scope, "expected_revision": 1});
+        input
+            .as_object_mut()
+            .unwrap()
+            .extend(patch.as_object().unwrap().clone());
+        rejected_without_mutation(&client, &database, "update_project", input);
+    }
     let updated = call(&client, "update_project", valid.clone());
     assert_eq!(updated["revision"], 2);
     rejected_without_mutation(&client, &database, "update_project", valid);
+    let before = snapshot(&database);
+    let conflict = client.raw_call::<Value>("update_project", json!({
+        "project_id": scope, "expected_revision": 1,
+        "text_edits": [{"field": "description", "old_text": "absent", "new_text": "Never saved"}]
+    })).unwrap_err().to_string();
+    assert!(
+        conflict.contains("revision conflict"),
+        "unexpected error: {conflict}"
+    );
+    assert_eq!(snapshot(&database), before);
 }
 
 #[test]
@@ -324,7 +361,7 @@ fn simultaneous_project_edits_allow_one_winner_and_require_conflict_reread() {
                 barrier.wait();
                 client.raw_call::<Value>(
                     "update_project",
-                    json!({"project_id": scope, "expected_revision": 1, "description": format!("Writer {index}")}),
+                    json!({"project_id": scope, "expected_revision": 1, "text_edits": [{"field": "description", "old_text": "End-to-end test workspace", "new_text": format!("Writer {index}")}]}),
                 )
             })
         })
@@ -536,13 +573,13 @@ fn projects_isolate_records_links_context_actions_and_supersession_across_client
             ),
             (
                 "update_task",
-                json!({"task_id": foreign_task["id"], "expected_revision": foreign_task["revision"], "title": "Foreign edit", "priority": "medium"}),
+                json!({"task_id": foreign_task["id"], "expected_revision": foreign_task["revision"], "text_edits": [{"field": "title", "old_text": "Implement", "new_text": "Foreign edit"}], "priority": "medium"}),
             ),
             ("list_sources", json!({"task_id": foreign_task["id"]})),
             ("get_source", json!({"source_id": foreign_source["id"]})),
             (
                 "update_source",
-                json!({"source_id": foreign_source["id"], "expected_revision": foreign_source["revision"], "name": "Foreign edit"}),
+                json!({"source_id": foreign_source["id"], "expected_revision": foreign_source["revision"], "text_edits": [{"field": "name", "old_text": "Action", "new_text": "Foreign edit"}]}),
             ),
             (
                 "record_decision",
@@ -563,7 +600,7 @@ fn projects_isolate_records_links_context_actions_and_supersession_across_client
         } else {
             &b_dependency["id"]
         };
-        let mut patch = json!({"project_id": a, "task_id": a_task["id"], "expected_revision": a_task["revision"], "title": "Partial write must roll back"});
+        let mut patch = json!({"project_id": a, "task_id": a_task["id"], "expected_revision": a_task["revision"], "text_edits": [{"field": "title", "old_text": "Implement", "new_text": "Partial write must roll back"}], "topics": ["Rejected cross-project edit"]});
         patch[field] = json!([foreign_id]);
         rejected_without_mutation(&first, &database, "update_task", patch);
         let mut input = brief();

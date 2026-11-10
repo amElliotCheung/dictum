@@ -220,6 +220,40 @@ async fn workflow(discover: bool) -> Result<()> {
         let required = tool.input_schema.get("required").and_then(Value::as_array);
         if matches!(
             tool.name.as_ref(),
+            "update_project" | "update_task" | "update_source"
+        ) {
+            let edits = &input["properties"]["text_edits"];
+            assert!(!required.unwrap().contains(&json!("text_edits")));
+            assert_eq!(edits["type"], "array");
+            let item = edits["items"]
+                .get("$ref")
+                .and_then(Value::as_str)
+                .map(|reference| input.pointer(reference.strip_prefix('#').unwrap()).unwrap())
+                .unwrap_or(&edits["items"]);
+            assert_eq!(item["additionalProperties"], false);
+            for field in ["field", "old_text", "new_text"] {
+                assert!(item["required"].as_array().unwrap().contains(&json!(field)));
+            }
+            for field in ["old_text", "new_text"] {
+                assert_eq!(item["properties"][field]["type"], "string");
+            }
+            let description = tool.description.as_deref().unwrap();
+            assert!(description.contains("prefer text_edits"));
+            assert!(description.contains("match exactly once"));
+        }
+        if tool.name == "update_task" {
+            assert!(
+                !required
+                    .unwrap()
+                    .contains(&json!("acceptance_criteria_edits"))
+            );
+            assert_eq!(
+                input["properties"]["acceptance_criteria_edits"]["type"],
+                "array"
+            );
+        }
+        if matches!(
+            tool.name.as_ref(),
             "create_task" | "create_source" | "record_decision"
         ) {
             assert!(
