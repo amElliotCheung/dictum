@@ -89,6 +89,11 @@ impl FromSql for Id {
 /// restarts and clock regressions, including multiple writes in one millisecond.
 pub(crate) fn new_id(connection: &Connection) -> rusqlite::Result<Id> {
     let candidate = Id(uuid::Uuid::now_v7());
+    // One event may allocate an entity and topic identities before any row exists.
+    // Track those candidates per connection so one transaction cannot reuse an ID.
+    connection.execute_batch(
+        "CREATE TEMP TABLE IF NOT EXISTS reserved_ids (id TEXT PRIMARY KEY NOT NULL)",
+    )?;
     let previous: Option<Id> = connection.query_row(
         "SELECT max(id) FROM (
             SELECT max(id) AS id FROM projects
@@ -97,36 +102,44 @@ pub(crate) fn new_id(connection: &Connection) -> rusqlite::Result<Id> {
             UNION ALL SELECT max(id) FROM sources
             UNION ALL SELECT max(id) FROM decisions
             UNION ALL SELECT max(id) FROM task_comments
+            UNION ALL SELECT max(id) FROM events
+            UNION ALL SELECT max(id) FROM reserved_ids
         )",
         [],
         |row| row.get(0),
     )?;
-    let Some(previous) = previous.filter(|previous| candidate <= *previous) else {
-        return Ok(candidate);
-    };
-
-    // Increment the 74 variable suffix bits, skipping the fixed version/variant.
-    // Carry into the 48-bit millisecond field only after exhausting that suffix.
-    let raw = previous.0.as_u128();
-    let mut milliseconds = raw >> 80;
-    let rand_b_mask = (1_u128 << 62) - 1;
-    let mut suffix = (((raw >> 64) & 0xfff) << 62) | (raw & rand_b_mask);
-    if suffix == (1_u128 << 74) - 1 {
-        milliseconds += 1;
-        suffix = 0;
-        if milliseconds >= 1_u128 << 48 {
-            return Err(rusqlite::Error::ToSqlConversionFailure(Box::new(
-                std::io::Error::other("UUIDv7 timestamp space exhausted"),
-            )));
+    let id = match previous.filter(|previous| candidate <= *previous) {
+        None => candidate,
+        Some(previous) => {
+            // Increment the 74 variable suffix bits, skipping the fixed version/variant.
+            // Carry into the 48-bit millisecond field only after exhausting that suffix.
+            let raw = previous.0.as_u128();
+            let mut milliseconds = raw >> 80;
+            let rand_b_mask = (1_u128 << 62) - 1;
+            let mut suffix = (((raw >> 64) & 0xfff) << 62) | (raw & rand_b_mask);
+            if suffix == (1_u128 << 74) - 1 {
+                milliseconds += 1;
+                suffix = 0;
+                if milliseconds >= 1_u128 << 48 {
+                    return Err(rusqlite::Error::ToSqlConversionFailure(Box::new(
+                        std::io::Error::other("UUIDv7 timestamp space exhausted"),
+                    )));
+                }
+            } else {
+                suffix += 1;
+            }
+            Id(uuid::Uuid::from_u128(
+                (milliseconds << 80)
+                    | (7_u128 << 76)
+                    | ((suffix >> 62) << 64)
+                    | (2_u128 << 62)
+                    | (suffix & rand_b_mask),
+            ))
         }
-    } else {
-        suffix += 1;
-    }
-    Ok(Id(uuid::Uuid::from_u128(
-        (milliseconds << 80)
-            | (7_u128 << 76)
-            | ((suffix >> 62) << 64)
-            | (2_u128 << 62)
-            | (suffix & rand_b_mask),
-    )))
+    };
+    connection.execute(
+        "INSERT INTO reserved_ids (id) VALUES (?1)",
+        [id.to_string()],
+    )?;
+    Ok(id)
 }

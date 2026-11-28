@@ -49,39 +49,43 @@ Ask your connected agent to call these MCP tools in order. The objects below are
 tool arguments, not shell commands. Substitute the IDs returned by earlier calls.
 
 1. Call `list_projects` with `{}` and select the intended project. For a new
-   workspace, explicitly call `create_project`:
+   workspace, explicitly call `write_project`:
 
    ```json
-   {"name": "Example", "description": "An example project"}
+   {"command": {"create": {"name": "Example", "description": "An example project"}}}
    ```
 
-2. Call `create_source` with the returned project ID:
+2. Call `write_source` with the returned project ID:
 
    ```json
    {
-     "project_id": "PROJECT_ID",
-     "name": "Requirements",
-     "description": "Requirements for the example task",
-     "topics": ["visitor greetings"],
-     "content": "# Requirements\n\nShow a useful greeting."
+     "command": {"create": {
+       "project_id": "PROJECT_ID",
+       "name": "Requirements",
+       "description": "Requirements for the example task",
+       "topics": ["visitor greetings"],
+       "content": "# Requirements\n\nShow a useful greeting."
+     }}
    }
    ```
 
    Sources accept exactly one of Markdown `content` or an external `locator`.
    A locator registers a reference; the server does not fetch it automatically.
 
-3. Call `create_task`, replacing `SOURCE_ID` with the returned source ID:
+3. Call `write_task`, replacing `SOURCE_ID` with the returned source ID:
 
    ```json
    {
-     "project_id": "PROJECT_ID",
-     "title": "Add a greeting",
-     "topics": ["visitor greetings"],
-     "priority": "high",
-     "problem_or_goal": "Visitors need a useful greeting.",
-     "design": "Render the greeting described in the linked requirements.",
-     "acceptance_criteria": ["The greeting appears in the UI."],
-     "context_source_ids": ["SOURCE_ID"]
+     "command": {"create": {
+       "project_id": "PROJECT_ID",
+       "title": "Add a greeting",
+       "topics": ["visitor greetings"],
+       "priority": "high",
+       "problem_or_goal": "Visitors need a useful greeting.",
+       "design": "Render the greeting described in the linked requirements.",
+       "acceptance_criteria": ["The greeting appears in the UI."],
+       "context_source_ids": ["SOURCE_ID"]
+     }}
    }
    ```
 
@@ -99,7 +103,7 @@ tool arguments, not shell commands. Substitute the IDs returned by earlier calls
    source does not load its content into task context.
 
 Tasks accept `priority: "low"`, `"medium"`, or `"high"`; omitting it at creation
-defaults to `"medium"` for both one-time and recurring tasks. `update_task` can
+defaults to `"medium"` for both one-time and recurring tasks. `write_task` can
 change priority with the current `expected_revision`; omitting priority preserves
 it. `list_tasks` accepts an exact priority filter and returns high, medium, then
 low priority tasks, with ascending task IDs within each priority. Task context
@@ -112,72 +116,68 @@ human. Append execution evidence and output Source links with
 `record_task_comment.execution_result`. A one-time task can be marked `done` only
 after all dependency gates are satisfied and at least one successful execution
 comment exists. Comments never change lifecycle; update the brief or status
-directly with `update_task` when work changes.
+directly with `write_task` when work changes.
 Mutable project, task and source updates require the latest `expected_revision`. See
-[AGENTS.md](AGENTS.md) for all sixteen tools and their contracts, and
+[AGENTS.md](AGENTS.md) for all twelve tools and their contracts, and
 [WORKFLOW.md](WORKFLOW.md) for the embedded agent workflow. Its brevity principle
 applies to all guidance and record fields, including Source descriptions and
 action instructions: retain only what later humans or agents need to understand,
 decide, act or verify.
 
-## Make small text updates
+## Make reviewable changes
 
-`update_project`, `update_task`, and `update_source` accept `text_edits` so an
-approval request can show the exact old and new snippets without repeating a
-whole document. The client controls how approval arguments appear; native
+`write_project`, `write_task`, and `write_source` updates take `expected_revision`
+and one atomic `changes` list. Use `old_text`/`new_text` for exact snippets, or
+`old_value`/`new_value` for typed before/after replacements. `old_value` is an
+optional guard; when supplied it must match the current value. `new_value: null`
+clears a nullable field, `[]` clears a list, and an empty changes list still
+advances the revision. The client controls how approval arguments appear; native
 colored diff rendering is not guaranteed.
 
 ```json
 {
-  "project_id": "PROJECT_ID",
-  "task_id": "TASK_ID",
-  "expected_revision": 3,
-  "text_edits": [
-    {
-      "field": "design",
-      "old_text": "Retry twice.",
-      "new_text": "Retry three times."
-    }
-  ],
-  "acceptance_criteria_edits": [
-    {
-      "index": 0,
-      "old_text": "two attempts",
-      "new_text": "three attempts"
-    }
-  ]
+  "command": {"update": {
+    "project_id": "PROJECT_ID",
+    "task_id": "TASK_ID",
+    "expected_revision": 3,
+    "changes": [
+      {"field": "design", "old_text": "Retry twice.", "new_text": "Retry three times."},
+      {"field": "priority", "old_value": "medium", "new_value": "high"},
+      {"field": "acceptance_criteria", "index": 0,
+       "old_text": "two attempts", "new_text": "three attempts"}
+    ]
+  }}
 }
 ```
 
-Each tool accepts these `text_edits.field` values:
+Change fields for each write tool:
 
 | Tool | Fields |
 | --- | --- |
-| `update_project` | `description` |
-| `update_task` | `title`, `problem_or_goal`, `design`, `alternatives_rejected`, `progress`, `trigger_event` |
-| `update_source` | `name`, `description`, `content`, `locator`, `action_instruction` |
+| `write_project` | `description`, `promoted_decision_ids` |
+| `write_task` | `title`, `problem_or_goal`, `design`, `alternatives_rejected`, `progress`, `trigger_event`, `acceptance_criteria`, `status`, `priority`, `parent_task_id`, `topics`, `context_source_ids`, `prerequisite_task_ids`, `completion_task_ids` |
+| `write_source` | `name`, `description`, `content`, `locator`, `context_policy`, `action_instruction`, `action`, `topics` |
 
-`action_instruction` edits an existing Source action's instruction.
-`acceptance_criteria_edits` is task-only; each zero-based `index` addresses an
-existing criterion. Use a full `acceptance_criteria` replacement to add, remove,
-or reorder criteria.
+Text fields accept ordered snippet changes; a typed replacement cannot mix with
+snippets on the same field. `acceptance_criteria` with an `index` edits one
+existing criterion; without `index`, `new_value` replaces the whole list.
+`action_instruction` edits an existing action and conflicts with an `action`
+replacement. Text snippets match exactly once; no normalization applies. A
+stale revision, ambiguous snippet, mismatched guard value, duplicate typed
+change, or invalid field leaves everything unchanged.
 
-Edits apply in array order. Each `old_text` must be nonempty and match exactly
-once in its target at that step, including overlapping occurrences; include more
-context when a snippet repeats. Matching preserves whitespace, newlines, and Unicode
-exactly. `new_text` may be empty, subject to the existing field validation.
-Nullable targets must already contain text; use a full replacement to initialize
-or clear them. Omitting an edit array or passing `[]` makes no text changes;
-explicit null is rejected.
+### Migrating retired tool names
 
-A field cannot receive both a full replacement and a text edit in one call,
-including explicit null for nullable fields. An `action` replacement conflicts with
-`action_instruction` edits, and an `acceptance_criteria` replacement conflicts
-with any criterion edits. Other field and relationship updates can accompany
-edits. All changes validate and commit atomically under `expected_revision`;
-failed matches, validation errors, or revision conflicts leave everything
-unchanged. Accepted updates retain the existing revision and timestamp behavior,
-including updates with empty edit arrays.
+The consolidated surface keeps the same behavior under fewer names. Host
+approval rules and prompts should target `write_project`, `write_task`,
+`write_source`, and `list_task_comments`.
+
+| Retired | Replacement |
+| --- | --- |
+| `create_project`, `update_project` | `write_project` with a `create` or `update` command |
+| `create_task`, `update_task` | `write_task` with a `create` or `update` command |
+| `create_source`, `update_source` | `write_source` with a `create` or `update` command |
+| `get_task_comment` | `list_task_comments` with `comment_id` |
 
 ## Read project or task context
 
@@ -213,15 +213,17 @@ authorized work. Dictum returns the instruction but does not execute it, cache i
 result, or require a follow-up recording call. If a Source action fails, warn the
 user. Actions have no triggers, due dates, or freshness state.
 
-With `update_source`, omitting `action` preserves it, `null` removes it, and a new
-object replaces it; the instruction must be nonblank. Only Source updates advance
-its revision and update time. Reading a Source leaves both unchanged.
+With a `write_source` update, omitting `action` preserves it, a change with
+`new_value: null` removes it, and a new object replaces it; the instruction must be
+nonblank. `action_instruction` edits an existing instruction. Only Source updates
+advance its revision and update time. Reading a Source leaves both unchanged.
 
 ## Organize records with topics
 
 Tasks, Sources, and decisions can have zero or more project topics. Optionally
-pass a `topics` array of names to `create_task`, `create_source`, and
-`record_decision`; omission or `[]` creates an unclassified record. These writes
+pass a `topics` array of names to the create branches of `write_task` and
+`write_source`, and to `record_decision`; omission or `[]` creates an unclassified
+record. These writes
 atomically reuse or create supplied topics; no separate topic tool or setup step
 is needed. Topic names are local to a project.
 Whitespace and case are normalized for exact reuse, while the first collapsed
@@ -247,7 +249,7 @@ filters before pagination. Unknown names return no matches; blank names fail.
 Lookup never creates a topic. Membership does not automatically include other
 records in context: keep explicit task context links and fetch needed Sources.
 
-`update_task` and `update_source` accept a replacement `topics` array under the
+`write_task` and `write_source` updates accept a replacement `topics` array under the
 record's latest `expected_revision`. Omission preserves membership and `[]` clears
 it. Null arrays, non-string elements, and blank names are rejected on all writes.
 Topic edits advance the task or Source revision. Topics are not inherited
@@ -282,27 +284,29 @@ Project discovery through `list_projects` remains unpaginated.
 ## Update a project and promote foundational decisions
 
 Call `list_projects` to identify the project and read its latest `revision`, then
-call `update_project` with that revision and optional replacements:
+call `write_project` with an update command:
 
 ```json
 {
-  "project_id": "PROJECT_ID",
-  "expected_revision": 1,
-  "description": "The project's current purpose and scope.",
-  "promoted_decision_ids": ["DECISION_ID"]
+  "command": {"update": {
+    "project_id": "PROJECT_ID",
+    "expected_revision": 1,
+    "changes": [
+      {"field": "description", "new_value": "The project's current purpose and scope."},
+      {"field": "promoted_decision_ids", "new_value": ["DECISION_ID"]}
+    ]
+  }}
 }
 ```
 
 The tool returns the updated project, increments `revision`, and sets server UTC
 `updated_at`. New projects start at revision 1 with matching `created_at` and
 `updated_at`. Each accepted update increments revision, including identical values
-or an update with optional fields omitted. Omitted fields preserve their
-values; descriptions must be nonblank when supplied. `promoted_decision_ids`
-replaces the ordered references, `[]` clears them, and null values and unknown
-fields are rejected. References must identify decisions in this project;
-duplicate references to the same decision chain retain the first supplied ID and
-position. Description, text edits, and references are validated and written
-atomically.
+or an empty changes list. Description changes may use exact snippets or a whole
+replacement. `promoted_decision_ids` replaces the ordered references and `[]`
+clears them; null values and unknown fields are rejected. References must identify
+decisions in this project; duplicate references to the same decision chain retain
+the first supplied ID and position. Changes are validated and written atomically.
 The project ID, name and creation time are preserved. On a revision conflict,
 reread with `list_projects` and reassess the edit before retrying.
 
@@ -380,7 +384,7 @@ the same question.
 
 ## Subtasks
 
-Create a direct subtask by supplying `parent_task_id` to `create_task`. Parent and
+Create a direct subtask by supplying `parent_task_id` to `write_task` create. Parent and
 child must belong to the same project and have the same kind: one-time with
 one-time, recurring with recurring. Only one level is supported. Recurring
 subtasks must explicitly set `kind: "recurring"`; the default remains `one_time`.
@@ -390,7 +394,7 @@ acceptance criteria in the child. The two briefs complement each other without
 repeating shared content. `get_context` with a subtask ID returns it and its complete
 `parent_task` together, without recursively expanding parent sources or history.
 
-In `update_task`, an omitted parent preserves it, null detaches it, and an ID
+In a `write_task` update, an omitted parent preserves it, null detaches it, and an ID
 reparents the task. A task with children cannot itself become a subtask. In
 `list_tasks`, omitted `parent_task_id` lists all tasks, null lists roots, and an ID
 lists direct children. Hierarchy organizes work; add explicit dependencies when
@@ -398,7 +402,7 @@ children must finish before a parent can finish.
 
 ## Versioned comments and execution reports
 
-A task starts at `revision: 1`. Every accepted `update_task` advances that version,
+A task starts at `revision: 1`. Every accepted `write_task` update advances that version,
 including status, progress, priority, and relationship edits. Comment appends leave
 the task revision and update time unchanged.
 
@@ -449,15 +453,16 @@ Use `list_task_comments` with a small page such as `page_size: 5` (default 20,
 maximum 100 per page) for newest-first history,
 `next_before_id` as `before_id` to continue, and optional `has_execution_result` to
 filter. Stop when the needed context is found; avoid routine full-history scans.
-`get_task_comment` expands a particular `comment_id`, and `get_source` expands
+`list_task_comments` with `comment_id` returns one complete scoped comment, and `get_source` expands
 only the outputs needed for the task. Check new comments independently of task
 revision changes, using `list_task_comments` rather than reloading full task
 context solely to poll comments. Comments never require `expected_revision`;
 their `task_revision` identifies what they discuss.
 
-Versions identify task records, not retained historical brief bodies or frozen
-parent/source context. Historical success still satisfies the execution-evidence
-gate; agents and humans decide whether it applies to the final work.
+Versions identify task records. Context presents the current brief and current
+parent and Source records. The internal log retains earlier task and Source values
+recorded since event storage began. Historical success satisfies the execution
+evidence gate, and agents and humans decide whether it applies to the final work.
 
 ## Open the dashboard
 
@@ -515,10 +520,15 @@ npm ci
 npm run build
 ```
 
-Only the current schema (v17) is supported. Startup rejects older databases
-without modifying them; preserve the file and use a fresh path such as
-`.dictum/dictum-v17.sqlite3`. Re-create needed records through MCP rather than
-migrating the older database.
+Only schema v18 is supported. Startup rejects other versions without modifying
+them. Preserve an older database and use a fresh path such as
+`.dictum/dictum-v18.sqlite3`. To carry a populated v17 database forward, run
+`dictum-mcp import-v17 --source OLD --destination NEW`. It reads a consistent
+snapshot of the source and publishes a new database after verifying that replay
+reproduces the imported projections. `dictum-mcp rebuild --database PATH`
+replays the internal event log into empty projections atomically; a failed
+rebuild rolls back and leaves the database usable. The event log is internal:
+neither MCP nor the dashboard exposes events or replay.
 
 ## License
 

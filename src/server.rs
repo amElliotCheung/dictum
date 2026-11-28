@@ -44,23 +44,22 @@ impl DictumServer {
 #[tool_router]
 impl DictumServer {
     #[tool(
-        description = "Create an explicitly intended project with a name and description. Names need not be unique. Returns a server-assigned ID, revision 1 and equal UTC creation/update times.",
+        description = "Create a project or update its metadata through one typed command. Create branch: {\"create\":{name,description}}; names need not be unique. Update branch: {\"update\":{project_id,expected_revision,changes}}. Use description changes with exact old_text/new_text snippets or a whole replacement old_value/new_value, and promoted_decision_ids to replace ordered anchors ([] clears, null is invalid). Description snippets may repeat in order. A whole replacement cannot mix with snippets on the same field. Every accepted update, including an empty changes list, advances revision and UTC updated_at atomically; stale revisions and validation failures leave all data unchanged. Same-chain promotion duplicates retain the first anchor and order; historical anchors are allowed and resolve to current statements in context without rewriting anchors.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
             open_world_hint = false
         )
     )]
-    async fn create_project(
+    async fn write_project(
         &self,
-        Parameters(input): Parameters<CreateProject>,
+        Parameters(input): Parameters<WriteProject>,
     ) -> Result<Json<Project>, String> {
-        self.database(move |store| store.create_project(input))
-            .await
+        self.database(move |store| store.write_project(input)).await
     }
 
     #[tool(
-        description = "Discover projects by optional name/description query. Returns unpaginated projects with IDs, names, descriptions, ordered promoted_decision_ids, complete project.topics directories, revisions and UTC creation/update times. Promoted references are stable anchors; get_context resolves their current summaries. Topic creation leaves the project revision unchanged. Use the latest revision as expected_revision for update_project. Resolve ambiguous or missing matches with the human before selecting or creating a project.",
+        description = "Discover projects by optional name/description query. Returns unpaginated projects with IDs, names, descriptions, ordered promoted_decision_ids, complete project.topics directories, revisions and UTC creation/update times. Promoted references are stable anchors; get_context resolves their current summaries. Topic creation leaves the project revision unchanged. Use the latest revision as expected_revision in the write_project update command. Resolve ambiguous or missing matches with the human before selecting or creating a project.",
         annotations(read_only_hint = true, idempotent_hint = true, open_world_hint = false)
     )]
     async fn list_projects(
@@ -76,34 +75,18 @@ impl DictumServer {
     }
 
     #[tool(
-        description = "Update an existing project's description or promoted decision references using project_id and the latest expected_revision. For small description changes prefer text_edits [{field,old_text,new_text}] to keep approval arguments compact. Edits apply in order; old_text must be nonempty and match exactly once, including overlaps. No fuzzy matching or normalization. Do not also replace an edited field. All changes are atomic. Omitted fields preserve values; supplied description must be nonblank. promoted_decision_ids replaces ordered references ([] clears); null and unknown fields are rejected. References must be existing decisions in this project; same-chain duplicates retain the first supplied anchor and its order. Historical references are allowed and get_context resolves current statements without rewriting anchors or advancing project revision. Promote a small set of foundational choices for prominence; all current decisions remain effective and promotion grants no execution authorization. Every accepted update, including identical values or no changed fields, increments revision and sets server UTC updated_at. Preserves ID, name and created_at. Validation and stale revision failures leave all data unchanged; reread and reassess before retrying.",
+        description = "Create or update a task through one typed command. Create branch: {\"create\":{project_id,title,problem_or_goal,design,acceptance_criteria,topics?,parent_task_id?,kind?,priority?,trigger_event?,alternatives_rejected?,context_source_ids,prerequisite_task_ids,completion_task_ids}}. Update branch: {\"update\":{project_id,task_id,expected_revision,changes}}. Changes are ordered and atomic; use old_text/new_text for exact snippets and old_value/new_value for typed scalar or list replacements. new_value null clears nullable fields; [] clears list membership. Text and indexed acceptance_criteria snippets may repeat in order. Use at most one typed replacement per field and keep it separate from snippets on that field. A stale revision, ambiguous snippet, mismatched old_value, invalid lifecycle change, duplicate replacement or cross-project reference leaves all data unchanged. Every accepted update advances revision/updated_at. Start gates, cycle checks, done gates and the required success/no_change execution comment are enforced. Topics reuse or create project-local names ignoring case/whitespace; missing names are allocated atomically. Optional parent_task_id requires a same-kind root; subtasks cannot have children. Dependencies target one_time tasks.",
         annotations(
             read_only_hint = false,
-            destructive_hint = false,
+            destructive_hint = true,
             open_world_hint = false
         )
     )]
-    async fn update_project(
+    async fn write_task(
         &self,
-        Parameters(input): Parameters<UpdateProject>,
-    ) -> Result<Json<Project>, String> {
-        self.database(move |store| store.update_project(input))
-            .await
-    }
-
-    #[tool(
-        description = "Create a task's brief, optional topics and context links atomically in an existing project_id. Topics default to []; null and blank names fail. Reuse project.topics names when helpful; missing names are created within this project, ignoring case/whitespace and deduplicating repeats. Optional parent_task_id requires a same-kind root in this project; subtasks cannot have children. Put shared goals, constraints and approach in the parent, specific work/design/criteria in the child; read both briefs through get_context. Lifecycle, priority, context sources and dependencies remain explicit on each task. Priority defaults to medium. Immutable kind defaults to one_time (todo); recurring defaults to active and reuses one task across executions. Optional nonblank trigger_event is recurring-only external-event metadata, not a schedule or authorization. Dependencies target one_time tasks. Creation starts revision 1 without executing work.",
-        annotations(
-            read_only_hint = false,
-            destructive_hint = false,
-            open_world_hint = false
-        )
-    )]
-    async fn create_task(
-        &self,
-        Parameters(input): Parameters<CreateTask>,
+        Parameters(input): Parameters<WriteTask>,
     ) -> Result<Json<Task>, String> {
-        self.database(move |store| store.create_task(input)).await
+        self.database(move |store| store.write_task(input)).await
     }
 
     #[tool(
@@ -123,7 +106,7 @@ impl DictumServer {
     }
 
     #[tool(
-        description = "Read one consistent snapshot using an existing project_id: full project with topics, ordered promoted_decision_ids and promoted_decisions summaries (stable reference_id, current id and statement), all full current decisions and always sources. Promoted chains resolve to their current decision in this snapshot without rewriting references or advancing project revision. Promotion emphasizes foundational choices; all current decisions remain effective. Record topics support discovery without expanding context or inheriting sources. Optional task_id adds full task/parent briefs, progress, dependency state, explicit context sources and bounded comments. Without a task, task/parent_task/dependency_state and latest execution fields are null; recent_comments is empty. Read both briefs; parent sources, dependencies and comments are not inherited. Inline sources are returned in full; keep always sources short and task links relevant. recent_comments holds ten newest comments; latest_execution and latest_successful_execution may repeat their IDs. Historical briefs are not retained: compare comment task_revision with the current task and assess evidence applicability. Fetch older comments/replies or outputs as needed with list_task_comments, get_task_comment or get_source. Poll comments independently of task revisions. Reading never records work. When using a Source, perform its action afresh within current task authorization; results are not cached or recorded. If a Source action fails, warn the user.",
+        description = "Read one consistent snapshot using an existing project_id: full project with topics, ordered promoted_decision_ids and promoted_decisions summaries (stable reference_id, current id and statement), all full current decisions and always sources. Promoted chains resolve to their current decision in this snapshot without rewriting references or advancing project revision. Promotion emphasizes foundational choices; all current decisions remain effective. Record topics support discovery without expanding context or inheriting sources. Optional task_id adds full task/parent briefs, progress, dependency state, explicit context sources and bounded comments. Without a task, task/parent_task/dependency_state and latest execution fields are null; recent_comments is empty. Read both briefs; parent sources, dependencies and comments are not inherited. Inline sources are returned in full; keep always sources short and task links relevant. recent_comments holds ten newest comments; latest_execution and latest_successful_execution may repeat their IDs. Context returns the current brief. Compare comment task_revision with the current task and assess evidence applicability. Fetch older comments, one scoped comment or outputs as needed with list_task_comments (comment_id or before_id) or get_source. Poll comments independently of task revisions. Reading never records work. When using a Source, perform its action afresh within current task authorization; results are not cached or recorded. If a Source action fails, warn the user.",
         annotations(read_only_hint = true, idempotent_hint = true, open_world_hint = false)
     )]
     async fn get_context(
@@ -135,22 +118,7 @@ impl DictumServer {
     }
 
     #[tool(
-        description = "Update a task using existing project_id and latest expected_revision. For small text changes prefer text_edits [{field,old_text,new_text}] and acceptance_criteria_edits [{index,old_text,new_text}] to keep approval arguments compact. Criteria indices are zero-based and must exist; use full acceptance_criteria to add/remove/reorder. Each edit array applies in order; old_text must be nonempty and match exactly once, including overlaps. No fuzzy matching or normalization. Nullable targets must contain text. Do not also replace an edited field or criteria array. Edit arrays reject null. All changes are atomic. Every accepted update advances revision/updated_at, including identical values. Kind is immutable. Omitted fields preserve values; null clears nullable text/trigger_event. Supplied topics atomically replace membership, reusing or creating project-local names ignoring case/whitespace; [] clears membership; null and blank names are rejected. For parent_task_id, null detaches; an ID reparents beneath a same-kind root in this project. A task with children cannot become a child; parentage has no implicit lifecycle or dependency effects. Supplied context/dependency arrays replace that set ([] clears). Entering one_time in_progress checks start gates; done requires satisfied start/completion gates and at least one success/no_change execution comment targeting any task version. Recurring uses active/paused; trigger_event is recurring-only metadata. Comments preserve task revision/time/status; request rework by editing the brief or status. Dependencies target one_time tasks.",
-        annotations(
-            read_only_hint = false,
-            destructive_hint = true,
-            open_world_hint = false
-        )
-    )]
-    async fn update_task(
-        &self,
-        Parameters(input): Parameters<UpdateTask>,
-    ) -> Result<Json<Task>, String> {
-        self.database(move |store| store.update_task(input)).await
-    }
-
-    #[tool(
-        description = "Every comment, with or without execution_result, must help later humans or agents understand, review or resume the task. Use 1-3 short sentences/bullets with new findings, corrections, blockers, next steps or evidence. Executions identify work/checks, tested implementation or artifact, outcome and relevant limitations. Honor required reports and completion evidence; fresh verification can warrant no_change. Link long artifacts as output Sources when needed. Requires existing project_id, task_id and task_revision actually read (1..current); historical targets remain valid without retained brief snapshots. body is nonblank Markdown, max 4000 characters, a limit not a target. reply_to_comment_id must reference this task. Optional execution_result has outcome success/no_change/failure and same-project output_source_ids. Success/no_change checks all current dependency gates; failure/ordinary comments may report unmet gates. Appends and output links are atomic; task revision, updated_at and lifecycle stay unchanged, including done/paused tasks. Output Sources remain mutable. Evidence is reported, not independently verified.",
+        description = "Every comment, with or without execution_result, must help later humans or agents understand, review or resume the task. Use 1-3 short sentences/bullets with new findings, corrections, blockers, next steps or evidence. Executions identify work/checks, tested implementation or artifact, outcome and relevant limitations. Honor required reports and completion evidence; fresh verification can warrant no_change. Link long artifacts as output Sources when needed. Requires existing project_id, task_id and task_revision actually read (1..current); earlier revisions are valid targets. body is nonblank Markdown, max 4000 characters, a limit not a target. reply_to_comment_id must reference this task. Optional execution_result has outcome success/no_change/failure and same-project output_source_ids. Success/no_change checks all current dependency gates; failure/ordinary comments may report unmet gates. Appends and output links are atomic; task revision, updated_at and lifecycle stay unchanged, including done/paused tasks. Output Sources remain mutable. Evidence is reported, not independently verified.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -166,7 +134,7 @@ impl DictumServer {
     }
 
     #[tool(
-        description = "Read full task comments newest ID first in an existing project_id/task_id. Fetch history only for a concrete question; prefer small pages (e.g. page_size=5) and stop when answered. page_size defaults to 20 (1..100). Pass next_before_id as before_id for older entries; the cursor must belong to this task/project regardless of filter. Omit has_execution_result for all comments, true for executions, false for ordinary comments. Later appends preserve older page membership. Comments change without task revisions; when polling, start without before_id, then page backward to a previously seen ID or history end so bursts are not missed. Track IDs per filter to avoid reprocessing. Each entry includes task_revision, full body, optional reply ID and execution result/output Source IDs. Replies are flat; use get_task_comment for a known target and get_source for needed outputs. Reads never mutate task state.",
+        description = "Read full task comments newest ID first in an existing project_id/task_id, or one scoped comment with comment_id. A comment_id returns the complete immutable comment in the same list shape with next_before_id null and cannot be combined with pagination or filter fields; use it for a known target. Without comment_id, fetch history only for a concrete question; prefer small pages (e.g. page_size=5) and stop when answered. page_size defaults to 20 (1..100). Pass next_before_id as before_id for older entries; the cursor must belong to this task/project regardless of filter. Omit has_execution_result for all comments, true for executions, false for ordinary comments. Later appends preserve older page membership. Comments change without task revisions; when polling, start without before_id, then page backward to a previously seen ID or history end so bursts are not missed. Track IDs per filter to avoid reprocessing. Each entry includes task_revision, full body, optional reply ID and execution result/output Source IDs. Replies are flat; use get_source for needed outputs. Reads never mutate task state.",
         annotations(read_only_hint = true, idempotent_hint = true, open_world_hint = false)
     )]
     async fn list_task_comments(
@@ -178,30 +146,18 @@ impl DictumServer {
     }
 
     #[tool(
-        description = "Read one complete immutable comment using existing project_id, task_id and comment_id. The comment must belong to this task/project. Returns full Markdown body, targeted task_revision, recording time, optional reply_to_comment_id and optional execution result with output Source IDs. Reply ancestors are not expanded recursively; call this tool for an earlier target and get_source for output documents. A task revision identifies its version but historical brief snapshots are not retained.",
-        annotations(read_only_hint = true, idempotent_hint = true, open_world_hint = false)
-    )]
-    async fn get_task_comment(
-        &self,
-        Parameters(input): Parameters<GetTaskComment>,
-    ) -> Result<Json<TaskComment>, String> {
-        self.database(move |store| store.get_task_comment(input))
-            .await
-    }
-
-    #[tool(
-        description = "Register reusable information or a durable output in an existing project_id with name, description, optional topics (default []), and exactly one of inline Markdown content or external locator. Reuse project.topics when helpful; missing names are created atomically, ignoring case and whitespace. Null arrays and blank names fail. context_policy defaults to when_relevant. always Sources enter every context; reserve them for concise essentials such as environment scope, exact identifiers and verification dates/references. Facts describe current state; decisions record accepted choices. Keep long artifacts when_relevant; link needed task context. Optional action contains an instruction for the agent to perform afresh when using this Source, within current task authorization; results are not cached or recorded. Registration does not create an external resource.",
+        description = "Create or update a Source through one typed command. Create branch: {\"create\":{project_id,name,description,topics?,content?,locator?,context_policy?,action?}}, with exactly one of inline Markdown content or external locator. Update branch: {\"update\":{project_id,source_id,expected_revision,changes}}. Changes are ordered and atomic; text fields accept exact old_text/new_text snippets or whole value replacements with old_value/new_value. new_value null clears nullable content, locator or action; change content and locator together to switch representation. Replacing an action conflicts with action_instruction. Empty changes still advance revision. Reuse project.topics names when helpful; missing names are allocated atomically, ignoring case and whitespace. always Sources enter every context; reserve them for concise environment facts and exact identifiers. Optional action contains only a nonblank instruction to perform afresh within current authorization; results are not cached or recorded. Registration does not create an external resource.",
         annotations(
             read_only_hint = false,
-            destructive_hint = false,
+            destructive_hint = true,
             open_world_hint = false
         )
     )]
-    async fn create_source(
+    async fn write_source(
         &self,
-        Parameters(input): Parameters<CreateSource>,
+        Parameters(input): Parameters<WriteSource>,
     ) -> Result<Json<Source>, String> {
-        self.database(move |store| store.create_source(input)).await
+        self.database(move |store| store.write_source(input)).await
     }
 
     #[tool(
@@ -225,21 +181,6 @@ impl DictumServer {
     ) -> Result<Json<Source>, String> {
         self.database(move |store| store.get_source(&input.project_id, input.source_id))
             .await
-    }
-
-    #[tool(
-        description = "Update a Source in project_id with expected_revision. For small text changes prefer text_edits [{field,old_text,new_text}] to keep approval arguments compact. Edits apply in order; old_text must be nonempty and match exactly once, including overlaps. No fuzzy matching or normalization. Nullable targets must contain text. Do not also replace an edited field; action_instruction edits the existing action.instruction and conflicts with any action patch, including null. text_edits rejects null. All changes are atomic. Supplied topics replace membership atomically, reusing or creating project-local names ignoring case/whitespace; [] clears membership; null and blank names fail. Omitted fields preserve values; null clears content, locator or action. Exactly one of content/locator must remain; switch them in one call. Optional action contains only a nonblank instruction; results are not cached or recorded.",
-        annotations(
-            read_only_hint = false,
-            destructive_hint = true,
-            open_world_hint = false
-        )
-    )]
-    async fn update_source(
-        &self,
-        Parameters(input): Parameters<UpdateSource>,
-    ) -> Result<Json<Source>, String> {
-        self.database(move |store| store.update_source(input)).await
     }
 
     #[tool(

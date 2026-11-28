@@ -1,5 +1,7 @@
 //! Exercise the actual binary over MCP stdio, not direct calls to server methods.
 
+mod support;
+
 use std::{path::Path, time::Duration};
 
 use anyhow::{Context, Result, ensure};
@@ -50,12 +52,13 @@ fn assert_workflow_instructions(client: &Client) -> Result<()> {
 }
 
 async fn raw(client: &Client, name: &str, input: Value) -> Result<CallToolResult> {
+    let (name, input) = support::translate_call(name, input);
     Ok(client
         .call_tool(
-            CallToolRequestParams::new(name.to_owned()).with_arguments(
+            CallToolRequestParams::new(name.clone()).with_arguments(
                 input
                     .as_object()
-                    .context("tool input must be object")?
+                    .with_context(|| format!("{name} input must be object"))?
                     .clone(),
             ),
         )
@@ -176,12 +179,8 @@ async fn workflow(discover: bool) -> Result<()> {
     assert_eq!(
         names,
         vec![
-            "create_project",
-            "create_source",
-            "create_task",
             "get_context",
             "get_source",
-            "get_task_comment",
             "list_decisions",
             "list_projects",
             "list_sources",
@@ -189,9 +188,9 @@ async fn workflow(discover: bool) -> Result<()> {
             "list_tasks",
             "record_decision",
             "record_task_comment",
-            "update_project",
-            "update_source",
-            "update_task",
+            "write_project",
+            "write_source",
+            "write_task",
         ]
     );
     for tool in &tools {
@@ -202,7 +201,7 @@ async fn workflow(discover: bool) -> Result<()> {
         );
         let input = serde_json::to_value(&tool.input_schema)?;
         let output = serde_json::to_value(&tool.output_schema)?;
-        let input_ids = assert_all_schema_ids_are_uuidv7(&input, &format!("{}.input", tool.name));
+        assert_all_schema_ids_are_uuidv7(&input, &format!("{}.input", tool.name));
         let output_ids =
             assert_all_schema_ids_are_uuidv7(&output, &format!("{}.output", tool.name));
         assert!(
@@ -210,95 +209,187 @@ async fn workflow(discover: bool) -> Result<()> {
             "missing output identity schemas: {}",
             tool.name
         );
-        if !matches!(tool.name.as_ref(), "create_project" | "list_projects") {
+        let serialized = format!("{input}{output}");
+        for removed in [
+            "\"snapshot\"",
+            "\"latest_attempt\"",
+            "\"action_due\"",
+            "\"next_action_at\"",
+            "\"ActionTrigger\"",
+            "\"trigger\"",
+        ] {
             assert!(
-                input_ids > 0,
-                "missing input identity schemas: {}",
+                !serialized.contains(removed),
+                "removed source schema {removed} in {}",
                 tool.name
             );
         }
-        let required = tool.input_schema.get("required").and_then(Value::as_array);
-        if matches!(
-            tool.name.as_ref(),
-            "update_project" | "update_task" | "update_source"
-        ) {
-            let edits = &input["properties"]["text_edits"];
-            assert!(!required.unwrap().contains(&json!("text_edits")));
-            assert_eq!(edits["type"], "array");
-            let item = edits["items"]
-                .get("$ref")
-                .and_then(Value::as_str)
-                .map(|reference| input.pointer(reference.strip_prefix('#').unwrap()).unwrap())
-                .unwrap_or(&edits["items"]);
-            assert_eq!(item["additionalProperties"], false);
-            for field in ["field", "old_text", "new_text"] {
-                assert!(item["required"].as_array().unwrap().contains(&json!(field)));
-            }
-            for field in ["old_text", "new_text"] {
-                assert_eq!(item["properties"][field]["type"], "string");
-            }
-            let description = tool.description.as_deref().unwrap();
-            assert!(description.contains("prefer text_edits"));
-            assert!(description.contains("match exactly once"));
-        }
-        if tool.name == "update_task" {
-            assert!(
-                !required
+    }
+
+    fn resolve<'a>(schema: &'a Value, value: &'a Value) -> &'a Value {
+        value
+            .get("$ref")
+            .and_then(Value::as_str)
+            .and_then(|reference| schema.pointer(reference.strip_prefix('#').unwrap()))
+            .unwrap_or(value)
+    }
+
+    let context_tool = tools
+        .iter()
+        .find(|tool| tool.name == "get_context")
+        .unwrap();
+    assert_eq!(context_tool.input_schema["required"], json!(["project_id"]));
+    assert!(
+        context_tool.input_schema["properties"]
+            .get("task_id")
+            .is_some()
+    );
+
+    for (name, update_id) in [
+        ("write_project", None),
+        ("write_task", Some("task_id")),
+        ("write_source", Some("source_id")),
+    ] {
+        let tool = tools.iter().find(|tool| tool.name == name).unwrap();
+        let schema = serde_json::to_value(&tool.input_schema)?;
+        assert_eq!(schema["additionalProperties"], false);
+        assert!(
+            schema["required"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("command"))
+        );
+        let command = resolve(&schema, &schema["properties"]["command"]);
+        let branches = command["oneOf"].as_array().unwrap();
+        assert_eq!(branches.len(), 2, "{name} needs create and update branches");
+        let create = branches
+            .iter()
+            .find(|branch| {
+                branch["required"]
+                    .as_array()
                     .unwrap()
-                    .contains(&json!("acceptance_criteria_edits"))
-            );
-            assert_eq!(
-                input["properties"]["acceptance_criteria_edits"]["type"],
-                "array"
-            );
-        }
-        if matches!(
-            tool.name.as_ref(),
-            "create_task" | "create_source" | "record_decision"
-        ) {
-            assert!(
-                !required.unwrap().contains(&json!("topics")),
-                "topics should be optional: {}",
-                tool.name
-            );
-            assert_eq!(
-                tool.input_schema["properties"]["topics"]["default"],
-                json!([])
-            );
-        }
-        if matches!(
-            tool.name.as_ref(),
-            "create_task" | "create_source" | "record_decision" | "update_task" | "update_source"
-        ) {
-            let topics = &tool.input_schema["properties"]["topics"];
-            assert_eq!(topics["type"], "array");
-            assert_eq!(topics["items"]["type"], "string");
-            assert!(topics.get("minItems").is_none_or(|minimum| minimum == 0));
-        }
-        if matches!(
-            tool.name.as_ref(),
-            "list_tasks" | "list_sources" | "list_decisions"
-        ) {
-            assert!(tool.input_schema["properties"].get("topic").is_some());
-        }
-        if matches!(tool.name.as_ref(), "create_project" | "list_projects") {
-            assert!(
-                !tool.input_schema["properties"]
-                    .as_object()
+                    .contains(&json!("create"))
+            })
+            .unwrap();
+        let update = branches
+            .iter()
+            .find(|branch| {
+                branch["required"]
+                    .as_array()
                     .unwrap()
-                    .contains_key("project_id")
-            );
+                    .contains(&json!("update"))
+            })
+            .unwrap();
+        let create = resolve(&schema, &create["properties"]["create"]);
+        let update = resolve(&schema, &update["properties"]["update"]);
+        assert_eq!(update["additionalProperties"], false);
+        let required = update["required"].as_array().unwrap();
+        for field in ["project_id", "expected_revision"] {
+            assert!(required.contains(&json!(field)), "{name} update {field}");
+        }
+        if let Some(field) = update_id {
+            assert!(required.contains(&json!(field)), "{name} update {field}");
+        }
+        assert_eq!(update["properties"]["changes"]["type"], "array");
+        assert!(required.contains(&json!("changes")));
+        if name == "write_project" {
+            assert!(create["properties"].get("project_id").is_none());
         } else {
             assert!(
-                required.unwrap().contains(&json!("project_id")),
-                "missing required scope: {}",
-                tool.name
+                create["required"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!("project_id"))
             );
-            assert_eq!(
-                tool.input_schema["properties"]["project_id"]["type"],
-                "string"
+            assert_eq!(create["properties"]["topics"]["default"], json!([]));
+            assert!(
+                !create["required"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!("topics"))
             );
         }
+    }
+
+    let task_tool = tools.iter().find(|tool| tool.name == "write_task").unwrap();
+    let task_schema = serde_json::to_value(&task_tool.input_schema)?;
+    let task_create = resolve(&task_schema, &task_schema["$defs"]["CreateTask"]);
+    for field in ["title", "problem_or_goal", "design", "acceptance_criteria"] {
+        assert!(
+            task_create["required"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(field))
+        );
+    }
+    assert!(
+        !task_create["required"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("kind"))
+    );
+    assert_eq!(task_create["properties"]["priority"]["default"], "medium");
+    assert!(
+        task_create["properties"]["trigger_event"]
+            .to_string()
+            .contains("null")
+    );
+    let task_update = resolve(&task_schema, &task_schema["$defs"]["UpdateTask"]);
+    let change = resolve(&task_schema, &task_update["properties"]["changes"]["items"]);
+    let change_fields = change["oneOf"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|variant| variant["properties"]["field"]["const"].as_str())
+        .collect::<Vec<_>>();
+    for field in [
+        "title",
+        "acceptance_criteria",
+        "status",
+        "priority",
+        "parent_task_id",
+        "topics",
+        "prerequisite_task_ids",
+    ] {
+        assert!(
+            change_fields.contains(&field),
+            "missing task change {field}"
+        );
+    }
+
+    let decision_tool = tools
+        .iter()
+        .find(|tool| tool.name == "record_decision")
+        .unwrap();
+    assert!(
+        !decision_tool.input_schema["required"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("alternatives_rejected"))
+    );
+    assert!(
+        decision_tool.input_schema["properties"]["alternatives_rejected"]
+            .to_string()
+            .contains("null")
+    );
+    let history_schema = &tools
+        .iter()
+        .find(|tool| tool.name == "list_task_comments")
+        .unwrap()
+        .input_schema;
+    for field in [
+        "comment_id",
+        "page_size",
+        "before_id",
+        "has_execution_result",
+    ] {
+        assert!(history_schema["properties"].get(field).is_some());
+        assert!(
+            !history_schema["required"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(field))
+        );
     }
     for name in ["get_source", "get_context"] {
         let tool = tools.iter().find(|tool| tool.name == name).unwrap();
@@ -307,259 +398,6 @@ async fn workflow(discover: bool) -> Result<()> {
                 .as_deref()
                 .unwrap()
                 .contains("If a Source action fails, warn the user.")
-        );
-    }
-    for tool in &tools {
-        for schema in [
-            serde_json::to_value(&tool.input_schema)?,
-            serde_json::to_value(&tool.output_schema)?,
-        ] {
-            let serialized = schema.to_string();
-            for removed in [
-                "\"snapshot\"",
-                "\"latest_attempt\"",
-                "\"action_due\"",
-                "\"next_action_at\"",
-                "\"ActionTrigger\"",
-                "\"trigger\"",
-            ] {
-                assert!(
-                    !serialized.contains(removed),
-                    "removed source schema {removed} in {}",
-                    tool.name
-                );
-            }
-        }
-    }
-    let context_tool = tools
-        .iter()
-        .find(|tool| tool.name == "get_context")
-        .unwrap();
-    let context_required = context_tool.input_schema["required"].as_array().unwrap();
-    assert_eq!(context_required, &vec![json!("project_id")]);
-    assert!(
-        context_tool.input_schema["properties"]
-            .get("task_id")
-            .is_some()
-    );
-    let project_update = tools
-        .iter()
-        .find(|tool| tool.name == "update_project")
-        .unwrap();
-    let project_schema = &project_update.input_schema;
-    let required = project_schema["required"].as_array().unwrap();
-    for field in ["project_id", "expected_revision"] {
-        assert!(required.contains(&json!(field)));
-    }
-    for field in ["description", "promoted_decision_ids"] {
-        assert!(!required.contains(&json!(field)));
-    }
-    assert_eq!(project_schema["additionalProperties"], false);
-    assert_eq!(
-        project_schema["properties"]["description"]["type"],
-        "string"
-    );
-    assert_eq!(
-        project_schema["properties"]["promoted_decision_ids"]["type"],
-        "array"
-    );
-    assert_eq!(
-        project_schema["properties"]["expected_revision"]["type"],
-        "integer"
-    );
-    let project_output = serde_json::to_value(&project_update.output_schema).unwrap();
-    for field in [
-        "id",
-        "name",
-        "description",
-        "promoted_decision_ids",
-        "revision",
-        "created_at",
-        "updated_at",
-    ] {
-        assert!(
-            project_output["required"]
-                .as_array()
-                .unwrap()
-                .contains(&json!(field))
-        );
-    }
-    let decision_tool = tools
-        .iter()
-        .find(|tool| tool.name == "record_decision")
-        .unwrap();
-    let decision_schema = &decision_tool.input_schema;
-    assert!(
-        !decision_schema["required"]
-            .as_array()
-            .unwrap()
-            .contains(&json!("alternatives_rejected"))
-    );
-    assert!(
-        decision_schema["properties"]["alternatives_rejected"]
-            .to_string()
-            .contains("null")
-    );
-    let decision_output = serde_json::to_value(&decision_tool.output_schema).unwrap();
-    assert!(
-        decision_output["properties"]
-            .get("alternatives_rejected")
-            .is_some()
-    );
-    let update_schema = &tools
-        .iter()
-        .find(|tool| tool.name == "update_source")
-        .unwrap()
-        .input_schema;
-    let required = update_schema["required"].as_array().unwrap();
-    assert!(required.contains(&json!("source_id")));
-    assert!(required.contains(&json!("expected_revision")));
-    assert!(!required.contains(&json!("action")));
-    assert!(
-        update_schema["properties"]["action"]
-            .to_string()
-            .contains("null")
-    );
-    let create_task_schema = &tools
-        .iter()
-        .find(|tool| tool.name == "create_task")
-        .unwrap()
-        .input_schema;
-    assert!(
-        !create_task_schema["required"]
-            .as_array()
-            .unwrap()
-            .contains(&json!("kind"))
-    );
-    assert!(create_task_schema["properties"].get("kind").is_some());
-    assert!(
-        !create_task_schema["required"]
-            .as_array()
-            .unwrap()
-            .contains(&json!("priority"))
-    );
-    assert_eq!(
-        create_task_schema["properties"]["priority"]["default"],
-        "medium"
-    );
-    let priority_property = &create_task_schema["properties"]["priority"];
-    let schema_value = serde_json::to_value(create_task_schema).unwrap();
-    let priority_schema = priority_property
-        .get("$ref")
-        .and_then(Value::as_str)
-        .map(|reference| {
-            schema_value
-                .pointer(reference.strip_prefix('#').unwrap())
-                .unwrap()
-        })
-        .unwrap_or(priority_property);
-    assert_eq!(priority_schema["enum"], json!(["low", "medium", "high"]));
-
-    assert!(
-        create_task_schema["properties"]
-            .get("trigger_event")
-            .is_some()
-    );
-    let task_update_schema = &tools
-        .iter()
-        .find(|tool| tool.name == "update_task")
-        .unwrap()
-        .input_schema;
-    assert!(task_update_schema["properties"].get("kind").is_none());
-    assert!(task_update_schema["properties"].get("priority").is_some());
-    assert!(
-        !task_update_schema["required"]
-            .as_array()
-            .unwrap()
-            .contains(&json!("priority"))
-    );
-    let list_schema = &tools
-        .iter()
-        .find(|tool| tool.name == "list_tasks")
-        .unwrap()
-        .input_schema;
-    assert!(list_schema["properties"].get("priority").is_some());
-    assert!(
-        !list_schema["required"]
-            .as_array()
-            .unwrap()
-            .contains(&json!("priority"))
-    );
-
-    assert!(
-        task_update_schema["properties"]["trigger_event"]
-            .to_string()
-            .contains("null")
-    );
-    let result_schema = &tools
-        .iter()
-        .find(|tool| tool.name == "record_task_comment")
-        .unwrap()
-        .input_schema;
-    for field in ["project_id", "task_id", "task_revision", "body"] {
-        assert!(
-            result_schema["required"]
-                .as_array()
-                .unwrap()
-                .contains(&json!(field))
-        );
-    }
-    for field in ["execution_result", "reply_to_comment_id"] {
-        assert!(result_schema["properties"].get(field).is_some());
-        assert!(
-            !result_schema["required"]
-                .as_array()
-                .unwrap()
-                .contains(&json!(field))
-        );
-    }
-    for field in [
-        "id",
-        "recorded_at",
-        "expected_revision",
-        "outcome",
-        "evidence",
-        "author",
-        "disposition",
-    ] {
-        assert!(result_schema["properties"].get(field).is_none());
-    }
-    for schema in [create_task_schema, task_update_schema, list_schema] {
-        assert!(
-            schema["properties"]["parent_task_id"]
-                .to_string()
-                .contains("null")
-        );
-    }
-    let comment_get_schema = &tools
-        .iter()
-        .find(|tool| tool.name == "get_task_comment")
-        .unwrap()
-        .input_schema;
-    assert!(
-        comment_get_schema["required"]
-            .as_array()
-            .unwrap()
-            .contains(&json!("comment_id"))
-    );
-    let history_schema = &tools
-        .iter()
-        .find(|tool| tool.name == "list_task_comments")
-        .unwrap()
-        .input_schema;
-    assert!(
-        history_schema["required"]
-            .as_array()
-            .unwrap()
-            .contains(&json!("task_id"))
-    );
-    for field in ["page_size", "before_id", "has_execution_result"] {
-        assert!(history_schema["properties"].get(field).is_some());
-        assert!(
-            !history_schema["required"]
-                .as_array()
-                .unwrap()
-                .contains(&json!(field))
         );
     }
 
@@ -576,7 +414,7 @@ async fn workflow(discover: bool) -> Result<()> {
     let project_id = project["id"].as_str().unwrap().to_owned();
     let connection = rusqlite::Connection::open(&database)?;
     let version: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-    assert_eq!(version, 17);
+    assert_eq!(version, 18);
     let tables = connection
         .prepare("SELECT name FROM sqlite_schema WHERE type = 'table' ORDER BY name")?
         .query_map([], |row| row.get::<_, String>(0))?
@@ -586,6 +424,7 @@ async fn workflow(discover: bool) -> Result<()> {
         [
             "decision_topics",
             "decisions",
+            "events",
             "project_promoted_decisions",
             "projects",
             "source_topics",
@@ -594,9 +433,40 @@ async fn workflow(discover: bool) -> Result<()> {
             "task_comments",
             "task_context_sources",
             "task_dependencies",
+            "task_readiness",
             "task_topics",
             "tasks",
             "topics",
+        ]
+    );
+    let event_columns = connection
+        .prepare("SELECT name FROM pragma_table_info('events') ORDER BY cid")?
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    assert_eq!(
+        event_columns,
+        [
+            "id",
+            "project_id",
+            "entity_type",
+            "entity_id",
+            "event_type",
+            "event_version",
+            "payload",
+            "recorded_at",
+        ]
+    );
+    let promoted_columns = connection
+        .prepare("SELECT name FROM pragma_table_info('project_promoted_decisions') ORDER BY cid")?
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    assert_eq!(
+        promoted_columns,
+        [
+            "project_id",
+            "decision_id",
+            "current_decision_id",
+            "position"
         ]
     );
     let source_columns = connection

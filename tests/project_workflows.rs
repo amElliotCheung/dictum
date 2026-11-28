@@ -33,10 +33,10 @@ fn task(store: &Project, title: &str) -> Task {
     store.create_task(input(task_input(title))).unwrap()
 }
 
-fn task_patch(task: &Task, mut patch: Value) -> UpdateTask {
+fn task_patch(task: &Task, mut patch: Value) -> Value {
     patch["task_id"] = json!(task.id);
     patch["expected_revision"] = json!(task.revision);
-    input(patch)
+    patch
 }
 
 fn complete(store: &Project, task: &Task) -> Task {
@@ -77,10 +77,10 @@ fn external(store: &Project, name: &str) -> Source {
         .unwrap()
 }
 
-fn source_patch(source: &Source, mut patch: Value) -> UpdateSource {
+fn source_patch(source: &Source, mut patch: Value) -> Value {
     patch["source_id"] = json!(source.id);
     patch["expected_revision"] = json!(source.revision);
-    input(patch)
+    patch
 }
 
 #[test]
@@ -627,7 +627,10 @@ fn source_action_updates_preserve_omissions_clear_null_and_reject_invalid_defini
         .update_source(source_patch(
             &retargeted,
             json!({
-                "text_edits": [{"field": "action_instruction", "old_text": "project-relevant messages", "new_text": "security changes"}]
+                "text_edits": [
+                    {"field": "action_instruction", "old_text": "project-relevant messages", "new_text": "security messages"},
+                    {"field": "action_instruction", "old_text": "security messages", "new_text": "security changes"}
+                ]
             }),
         ))
         .unwrap();
@@ -1167,7 +1170,7 @@ fn task_priorities_sort_filter_and_survive_revision_checked_updates_and_restart(
         .unwrap();
     let default = store.get_context(default.id).unwrap().task;
     assert_eq!(default.priority, TaskPriority::Low);
-    let stale = store.update_task(input(json!({"task_id": default.id, "expected_revision": default.revision - 1, "priority": "high", "title": "Must not overwrite"})));
+    let stale = store.update_task(json!({"task_id": default.id, "expected_revision": default.revision - 1, "priority": "high", "title": "Must not overwrite"}));
     assert!(stale.is_err());
     assert_eq!(
         store.get_context(default.id).unwrap().task.priority,

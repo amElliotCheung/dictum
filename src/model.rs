@@ -15,62 +15,13 @@ where
     Option::<T>::deserialize(deserializer).map(Some)
 }
 
-/// An omitted array preserves membership; an explicit null is invalid.
-fn non_null_patch<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+/// Distinguish an omitted change key from a supplied value. Only nullable types accept null.
+fn present<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
 where
     D: Deserializer<'de>,
     T: Deserialize<'de>,
 {
     T::deserialize(deserializer).map(Some)
-}
-
-/// A compact, exact before/after snippet for review in tool-call arguments.
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct TextEdit<Field> {
-    pub field: Field,
-    /// Nonempty literal text that must occur exactly once in the target at this step.
-    pub old_text: String,
-    /// Literal replacement; may be empty. No whitespace or newline normalization.
-    pub new_text: String,
-}
-
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum ProjectTextField {
-    Description,
-}
-
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum TaskTextField {
-    Title,
-    ProblemOrGoal,
-    Design,
-    AlternativesRejected,
-    Progress,
-    TriggerEvent,
-}
-
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum SourceTextField {
-    Name,
-    Description,
-    Content,
-    Locator,
-    ActionInstruction,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct AcceptanceCriterionEdit {
-    /// Zero-based index of an existing criterion. Use acceptance_criteria to change list structure.
-    pub index: usize,
-    /// Nonempty literal text that must occur exactly once in this criterion at this step.
-    pub old_text: String,
-    /// Literal replacement; may be empty, provided the resulting criterion is nonblank.
-    pub new_text: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -109,28 +60,10 @@ pub struct CreateProject {
 pub struct UpdateProject {
     /// Existing project ID from list_projects. Scope is not authorization or a work claim.
     pub project_id: Id,
+    /// Latest project revision; a mismatch rejects the whole update.
     pub expected_revision: i64,
-    /// Ordered exact snippet edits. Prefer for small changes; do not also replace the edited field.
-    /// Omitted/[]: no edits. Null is invalid. Every edit must match uniquely; all changes are atomic.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub text_edits: Vec<TextEdit<ProjectTextField>>,
-    /// Optional nonblank replacement description. Omission preserves; null is invalid.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "non_null_patch"
-    )]
-    #[schemars(with = "String")]
-    pub description: Option<String>,
-    /// Replace ordered decision references; omission preserves, [] clears, null is invalid.
-    /// Same-chain duplicates retain the first supplied reference and its order.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "non_null_patch"
-    )]
-    #[schemars(with = "Vec<Id>")]
-    pub promoted_decision_ids: Option<Vec<Id>>,
+    /// Ordered typed changes. An empty list still advances the revision.
+    pub changes: Vec<ProjectChange>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
@@ -388,6 +321,9 @@ pub struct ListTaskComments {
     pub before_id: Option<Id>,
     /// Omitted: all comments. True: execution comments. False: ordinary comments.
     pub has_execution_result: Option<bool>,
+    /// Return this one complete comment with a null cursor instead of a history page.
+    /// Cannot be combined with pagination or filter fields.
+    pub comment_id: Option<Id>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -396,14 +332,6 @@ pub struct TaskCommentList {
     pub comments: Vec<TaskComment>,
     /// Pass as before_id for the next page; absent when no older entries remain.
     pub next_before_id: Option<Id>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct GetTaskComment {
-    pub project_id: Id,
-    pub task_id: Id,
-    pub comment_id: Id,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -477,60 +405,10 @@ pub struct UpdateTask {
     /// Existing project ID from list_projects. Scope is not authorization or a work claim.
     pub project_id: Id,
     pub task_id: Id,
+    /// Latest task revision; a mismatch rejects the whole update.
     pub expected_revision: i64,
-    /// Ordered exact snippet edits. Prefer for small changes; do not also replace the edited field.
-    /// Omitted/[]: no edits. Null is invalid. Nullable targets must already contain text.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub text_edits: Vec<TextEdit<TaskTextField>>,
-    /// Ordered exact edits within existing criteria; cannot accompany an acceptance_criteria replacement.
-    /// Omitted/[]: no edits. Null is invalid. All edits and other changes commit atomically.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub acceptance_criteria_edits: Vec<AcceptanceCriterionEdit>,
-    /// Omitted: preserve. Array: replace; [] clears. Null and blank names are invalid.
-    #[serde(
-        default,
-        deserialize_with = "non_null_patch",
-        skip_serializing_if = "Option::is_none"
-    )]
-    #[schemars(with = "Vec<String>")]
-    pub topics: Option<Vec<String>>,
-    /// Omitted: preserve. Null: detach. ID: move beneath a same-kind root in this project.
-    #[serde(
-        default,
-        deserialize_with = "nullable_patch",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub parent_task_id: Option<Option<Id>>,
-    /// Omitted: preserve. Supplied: replace under expected_revision.
-    pub priority: Option<TaskPriority>,
-    /// Recurring only. Omitted: preserve. Null: clear. Nonblank string: replace.
-    #[serde(
-        default,
-        deserialize_with = "nullable_patch",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub trigger_event: Option<Option<String>>,
-    pub title: Option<String>,
-    pub problem_or_goal: Option<String>,
-    pub design: Option<String>,
-    pub acceptance_criteria: Option<Vec<String>>,
-    /// Omitted: preserve. Null: clear. String: replace.
-    #[serde(
-        default,
-        deserialize_with = "nullable_patch",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub alternatives_rejected: Option<Option<String>>,
-    pub status: Option<TaskStatus>,
-    #[serde(
-        default,
-        deserialize_with = "nullable_patch",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub progress: Option<Option<String>>,
-    pub context_source_ids: Option<Vec<Id>>,
-    pub prerequisite_task_ids: Option<Vec<Id>>,
-    pub completion_task_ids: Option<Vec<Id>>,
+    /// Ordered snippets and typed replacements. An empty list still advances the revision.
+    pub changes: Vec<TaskChange>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -582,44 +460,10 @@ pub struct UpdateSource {
     /// Existing project ID from list_projects. Scope is not authorization or a work claim.
     pub project_id: Id,
     pub source_id: Id,
+    /// Latest source revision; a mismatch rejects the whole update.
     pub expected_revision: i64,
-    /// Ordered exact snippet edits. Prefer for small changes; do not also replace the edited field.
-    /// action_instruction edits action.instruction and conflicts with any supplied action patch.
-    /// Omitted/[]: no edits. Null is invalid. Nullable targets must already contain text.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub text_edits: Vec<TextEdit<SourceTextField>>,
-    /// Omitted: preserve. Array: replace; [] clears. Null and blank names are invalid.
-    #[serde(
-        default,
-        deserialize_with = "non_null_patch",
-        skip_serializing_if = "Option::is_none"
-    )]
-    #[schemars(with = "Vec<String>")]
-    pub topics: Option<Vec<String>>,
-    pub name: Option<String>,
-    /// Replacement summary of contents and relevance.
-    pub description: Option<String>,
-    /// Omitted: preserve. Null: clear. Change content and locator together to switch representation.
-    #[serde(
-        default,
-        deserialize_with = "nullable_patch",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub content: Option<Option<String>>,
-    #[serde(
-        default,
-        deserialize_with = "nullable_patch",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub locator: Option<Option<String>>,
-    pub context_policy: Option<ContextPolicy>,
-    /// Omitted: preserve. Null: remove action.
-    #[serde(
-        default,
-        deserialize_with = "nullable_patch",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub action: Option<Option<SourceAction>>,
+    /// Ordered snippets and typed replacements. An empty list still advances the revision.
+    pub changes: Vec<SourceChange>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -671,4 +515,572 @@ pub struct DecisionList {
     pub decisions: Vec<Decision>,
     /// Pass as before_id for the next page; null when no matching older entries remain.
     pub next_before_id: Option<Id>,
+}
+
+// --- Consolidated write commands -------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WriteProject {
+    /// Exactly one create or update branch.
+    pub command: WriteProjectCommand,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum WriteProjectCommand {
+    Create(CreateProject),
+    Update(UpdateProject),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "field", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ProjectChange {
+    /// Snippet mode uses old_text/new_text. Typed replacement uses new_value (optional old_value guard).
+    Description {
+        #[serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        #[schemars(with = "String")]
+        old_text: Option<String>,
+        #[serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        #[schemars(with = "String")]
+        new_text: Option<String>,
+        #[serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        #[schemars(with = "String")]
+        old_value: Option<String>,
+        #[serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        #[schemars(with = "String")]
+        new_value: Option<String>,
+    },
+    /// Replace ordered references; [] clears. Optional old_value must match the current order.
+    PromotedDecisionIds {
+        #[serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        #[schemars(with = "Vec<Id>")]
+        old_value: Option<Vec<Id>>,
+        new_value: Vec<Id>,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WriteTask {
+    /// Exactly one create or update branch.
+    pub command: WriteTaskCommand,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum WriteTaskCommand {
+    Create(Box<CreateTask>),
+    Update(UpdateTask),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "field", rename_all = "snake_case", deny_unknown_fields)]
+pub enum TaskChange {
+    /// Snippet mode uses old_text/new_text; typed replacement uses new_value.
+    Title {
+        #[serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        #[schemars(with = "String")]
+        old_text: Option<String>,
+        #[serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        #[schemars(with = "String")]
+        new_text: Option<String>,
+        #[serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        #[schemars(with = "String")]
+        old_value: Option<String>,
+        #[serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        #[schemars(with = "String")]
+        new_value: Option<String>,
+    },
+    ProblemOrGoal {
+        #[serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        #[schemars(with = "String")]
+        old_text: Option<String>,
+        #[serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        #[schemars(with = "String")]
+        new_text: Option<String>,
+        #[serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        #[schemars(with = "String")]
+        old_value: Option<String>,
+        #[serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        #[schemars(with = "String")]
+        new_value: Option<String>,
+    },
+    Design {
+        #[serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        #[schemars(with = "String")]
+        old_text: Option<String>,
+        #[serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        #[schemars(with = "String")]
+        new_text: Option<String>,
+        #[serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        #[schemars(with = "String")]
+        old_value: Option<String>,
+        #[serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        #[schemars(with = "String")]
+        new_value: Option<String>,
+    },
+    /// Snippet mode edits existing text; typed new_value null clears the field.
+    AlternativesRejected {
+        #[serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        #[schemars(with = "String")]
+        old_text: Option<String>,
+        #[serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        #[schemars(with = "String")]
+        new_text: Option<String>,
+        #[serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        old_value: Option<Option<String>>,
+        #[serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        new_value: Option<Option<String>>,
+    },
+    /// Snippet mode edits existing text; typed new_value null clears progress.
+    Progress {
+        #[serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        #[schemars(with = "String")]
+        old_text: Option<String>,
+        #[serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        #[schemars(with = "String")]
+        new_text: Option<String>,
+        #[serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        old_value: Option<Option<String>>,
+        #[serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        new_value: Option<Option<String>>,
+    },
+    /// Recurring-only external event label. Snippet edits existing text; typed null clears it.
+    TriggerEvent {
+        #[serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        #[schemars(with = "String")]
+        old_text: Option<String>,
+        #[serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        #[schemars(with = "String")]
+        new_text: Option<String>,
+        #[serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        old_value: Option<Option<String>>,
+        #[serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        new_value: Option<Option<String>>,
+    },
+    /// With index: exact snippet inside that criterion. Without: full replacement.
+    AcceptanceCriteria {
+        #[serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        #[schemars(with = "usize")]
+        index: Option<usize>,
+        #[serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        #[schemars(with = "String")]
+        old_text: Option<String>,
+        #[serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        #[schemars(with = "String")]
+        new_text: Option<String>,
+        #[serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        #[schemars(with = "Vec<String>")]
+        old_value: Option<Vec<String>>,
+        #[serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        #[schemars(with = "Vec<String>")]
+        new_value: Option<Vec<String>>,
+    },
+    Status {
+        #[serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        #[schemars(with = "TaskStatus")]
+        old_value: Option<TaskStatus>,
+        new_value: TaskStatus,
+    },
+    Priority {
+        #[serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        #[schemars(with = "TaskPriority")]
+        old_value: Option<TaskPriority>,
+        new_value: TaskPriority,
+    },
+    ParentTaskId {
+        #[serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        old_value: Option<Option<Id>>,
+        #[serde(default, deserialize_with = "present")]
+        new_value: Option<Option<Id>>,
+    },
+    /// Replacement names; [] clears. Optional old_value compares normalized name sets.
+    Topics {
+        #[serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        #[schemars(with = "Vec<String>")]
+        old_value: Option<Vec<String>>,
+        new_value: Vec<String>,
+    },
+    ContextSourceIds {
+        #[serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        #[schemars(with = "Vec<Id>")]
+        old_value: Option<Vec<Id>>,
+        new_value: Vec<Id>,
+    },
+    PrerequisiteTaskIds {
+        #[serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        #[schemars(with = "Vec<Id>")]
+        old_value: Option<Vec<Id>>,
+        new_value: Vec<Id>,
+    },
+    CompletionTaskIds {
+        #[serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        #[schemars(with = "Vec<Id>")]
+        old_value: Option<Vec<Id>>,
+        new_value: Vec<Id>,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WriteSource {
+    /// Exactly one create or update branch.
+    pub command: WriteSourceCommand,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum WriteSourceCommand {
+    Create(Box<CreateSource>),
+    Update(UpdateSource),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "field", rename_all = "snake_case", deny_unknown_fields)]
+pub enum SourceChange {
+    Name {
+        #[serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        #[schemars(with = "String")]
+        old_text: Option<String>,
+        #[serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        #[schemars(with = "String")]
+        new_text: Option<String>,
+        #[serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        #[schemars(with = "String")]
+        old_value: Option<String>,
+        #[serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        #[schemars(with = "String")]
+        new_value: Option<String>,
+    },
+    Description {
+        #[serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        #[schemars(with = "String")]
+        old_text: Option<String>,
+        #[serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        #[schemars(with = "String")]
+        new_text: Option<String>,
+        #[serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        #[schemars(with = "String")]
+        old_value: Option<String>,
+        #[serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        #[schemars(with = "String")]
+        new_value: Option<String>,
+    },
+    /// Typed new_value null clears inline content; change locator in the same call to switch.
+    Content {
+        #[serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        #[schemars(with = "String")]
+        old_text: Option<String>,
+        #[serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        #[schemars(with = "String")]
+        new_text: Option<String>,
+        #[serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        old_value: Option<Option<String>>,
+        #[serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        new_value: Option<Option<String>>,
+    },
+    Locator {
+        #[serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        #[schemars(with = "String")]
+        old_text: Option<String>,
+        #[serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        #[schemars(with = "String")]
+        new_text: Option<String>,
+        #[serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        old_value: Option<Option<String>>,
+        #[serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        new_value: Option<Option<String>>,
+    },
+    ContextPolicy {
+        #[serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        #[schemars(with = "ContextPolicy")]
+        old_value: Option<ContextPolicy>,
+        new_value: ContextPolicy,
+    },
+    /// Edits the existing action instruction; typed null is invalid (clear via action).
+    ActionInstruction {
+        #[serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        #[schemars(with = "String")]
+        old_text: Option<String>,
+        #[serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        #[schemars(with = "String")]
+        new_text: Option<String>,
+        #[serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        #[schemars(with = "String")]
+        old_value: Option<String>,
+        #[serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        #[schemars(with = "String")]
+        new_value: Option<String>,
+    },
+    /// Whole action replacement; typed new_value null removes it.
+    Action {
+        #[serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        old_value: Option<Option<SourceAction>>,
+        #[serde(default, deserialize_with = "present")]
+        new_value: Option<Option<SourceAction>>,
+    },
+    /// Replacement names; [] clears. Optional old_value compares normalized name sets.
+    Topics {
+        #[serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        #[schemars(with = "Vec<String>")]
+        old_value: Option<Vec<String>>,
+        new_value: Vec<String>,
+    },
 }

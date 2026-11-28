@@ -1190,32 +1190,32 @@ fn uuidv7_generation_advances_past_persisted_future_ids_across_clients_and_resta
         .map(|writer| writer.join().unwrap()["id"].as_str().unwrap().to_owned())
         .collect::<Vec<_>>();
     concurrent.sort();
-    assert_eq!(
-        concurrent,
-        [
-            "ffffffff-0000-7000-8000-000000000002",
-            "ffffffff-0000-7000-8000-000000000003"
-        ]
-    );
-    // Creating the first task also created a topic through the same generator.
+    assert_eq!(concurrent.len(), 2);
+    assert_ne!(concurrent[0], concurrent[1]);
+    let first_id = first["id"].as_str().unwrap();
+    for id in &concurrent {
+        assert!(id.starts_with("ffffffff-0000-7000-8000-"));
+        assert!(id.as_str() > first_id);
+    }
+    // Task, topic and event identities share the generator and append namespace.
     drop(client);
     let restarted = Project::open(&database).unwrap();
     let next = scoped(&restarted, &scope, "create_task", brief());
-    assert_eq!(next["id"], "ffffffff-0000-7000-8000-000000000004");
+    let next_id = next["id"].as_str().unwrap();
+    assert!(next_id > concurrent[1].as_str());
     let tasks = scoped(&restarted, &scope, "list_tasks", json!({}));
     let actual = tasks["tasks"]
         .as_array()
         .unwrap()
         .iter()
-        .map(|task| task["id"].as_str().unwrap())
+        .map(|task| task["id"].as_str().unwrap().to_owned())
         .collect::<Vec<_>>();
-    assert_eq!(
-        actual,
-        [
-            "ffffffff-0000-7000-8000-000000000000",
-            "ffffffff-0000-7000-8000-000000000002",
-            "ffffffff-0000-7000-8000-000000000003",
-            "ffffffff-0000-7000-8000-000000000004"
-        ]
-    );
+    let mut expected = vec![
+        first_id.to_owned(),
+        concurrent[0].clone(),
+        concurrent[1].clone(),
+        next_id.to_owned(),
+    ];
+    expected.sort();
+    assert_eq!(actual, expected);
 }

@@ -135,7 +135,7 @@ fn comments_target_existing_versions_and_preserve_the_complete_task_across_resta
         "get_task_comment",
         json!({"task_id": original["id"], "comment_id": note["id"]}),
     );
-    assert_eq!(get, note);
+    assert_eq!(get, json!({"comments": [note], "next_before_id": null}));
     let history = call(
         &client,
         "list_task_comments",
@@ -588,7 +588,7 @@ fn schema_v5_is_rejected_without_changing_its_data_schema_or_file() {
     let error = String::from_utf8(output.stderr).unwrap();
     assert!(error.contains("version 5"), "unexpected error: {error}");
     assert!(
-        error.contains("schema version 17"),
+        error.contains("expected schema version 18"),
         "unexpected error: {error}"
     );
     assert_eq!(std::fs::read(&database).unwrap(), before);
@@ -662,7 +662,7 @@ fn recent_unsupported_versions_are_rejected_without_changing_existing_records() 
                 "unexpected error: {error}"
             );
             assert!(
-                error.contains("schema version 17"),
+                error.contains("expected schema version 18"),
                 "unexpected error: {error}"
             );
             assert_eq!(std::fs::read(&database).unwrap(), before);

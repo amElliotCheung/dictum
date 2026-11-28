@@ -70,10 +70,12 @@ CREATE TABLE decisions (
 CREATE TABLE project_promoted_decisions (
     project_id TEXT NOT NULL REFERENCES projects(id),
     decision_id TEXT NOT NULL,
+    current_decision_id TEXT NOT NULL,
     position INTEGER NOT NULL CHECK (position >= 0),
     PRIMARY KEY (project_id, decision_id),
     UNIQUE (project_id, position),
-    FOREIGN KEY (project_id, decision_id) REFERENCES decisions(project_id, id)
+    FOREIGN KEY (project_id, decision_id) REFERENCES decisions(project_id, id),
+    FOREIGN KEY (project_id, current_decision_id) REFERENCES decisions(project_id, id)
 );
 
 CREATE TABLE task_context_sources (
@@ -150,6 +152,26 @@ CREATE TABLE task_comment_sources (
     FOREIGN KEY (project_id, comment_id) REFERENCES task_comments(project_id, id),
     FOREIGN KEY (project_id, source_id) REFERENCES sources(project_id, id),
     PRIMARY KEY (comment_id, source_id)
+);
+
+CREATE TABLE task_readiness (
+    project_id TEXT NOT NULL REFERENCES projects(id),
+    task_id TEXT NOT NULL,
+    ready_to_start INTEGER NOT NULL CHECK (ready_to_start IN (0, 1)),
+    PRIMARY KEY (project_id, task_id),
+    FOREIGN KEY (project_id, task_id) REFERENCES tasks(project_id, id)
+);
+
+CREATE TABLE events (
+    id TEXT PRIMARY KEY NOT NULL CHECK (length(id) = 36 AND substr(id, 9, 1) = '-' AND substr(id, 14, 1) = '-' AND substr(id, 19, 1) = '-' AND substr(id, 24, 1) = '-' AND length(replace(id, '-', '')) = 32 AND replace(id, '-', '') NOT GLOB '*[^0-9a-f]*' AND substr(id, 15, 1) = '7' AND substr(id, 20, 1) IN ('8','9','a','b')),
+    project_id TEXT NOT NULL REFERENCES projects(id),
+    entity_type TEXT NOT NULL CHECK (entity_type IN ('project', 'task', 'source', 'decision', 'comment')),
+    entity_id TEXT NOT NULL CHECK (length(entity_id) = 36 AND substr(entity_id, 9, 1) = '-' AND substr(entity_id, 14, 1) = '-' AND substr(entity_id, 19, 1) = '-' AND substr(entity_id, 24, 1) = '-' AND length(replace(entity_id, '-', '')) = 32 AND replace(entity_id, '-', '') NOT GLOB '*[^0-9a-f]*' AND substr(entity_id, 15, 1) = '7' AND substr(entity_id, 20, 1) IN ('8','9','a','b')),
+    event_type TEXT NOT NULL CHECK (event_type IN ('project_created', 'project_updated', 'task_created', 'task_updated', 'source_created', 'source_updated', 'decision_recorded', 'comment_recorded', 'baseline')),
+    event_version INTEGER NOT NULL CHECK (event_version >= 1),
+    payload TEXT NOT NULL CHECK (json_valid(payload)),
+    recorded_at TEXT NOT NULL,
+    UNIQUE (project_id, id)
 );
 
 CREATE INDEX tasks_status ON tasks(project_id, status);

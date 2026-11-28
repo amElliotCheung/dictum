@@ -324,6 +324,7 @@ async fn dispatch(store: &Store, request: &Request, port: u16, token: &str) -> R
                     page_size,
                     before_id,
                     has_execution_result,
+                    comment_id: None,
                 })
             })
             .await
@@ -350,11 +351,7 @@ async fn dispatch(store: &Store, request: &Request, port: u16, token: &str) -> R
                 Err(response) => return response,
             };
             api_response(store, move |store| {
-                store.get_task_comment(GetTaskComment {
-                    project_id,
-                    task_id,
-                    comment_id,
-                })
+                store.get_task_comment(&project_id, task_id, comment_id)
             })
             .await
         }
