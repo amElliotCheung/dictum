@@ -1,10 +1,16 @@
 use std::{env, ffi::OsString, path::PathBuf};
 
 use anyhow::{Context, Result, bail};
-use dictum_mcp::{dashboard, server::DictumServer, store::Store};
+use dictum_mcp::{
+    dashboard,
+    id::Id,
+    server::DictumServer,
+    store::Store,
+    watch::{self, Cursor},
+};
 use rmcp::{ServiceExt, transport::stdio};
 
-const USAGE: &str = "Usage: dictum-mcp\n       dictum-mcp dashboard [--port PORT]\n       dictum-mcp rebuild [--database PATH]\n       dictum-mcp import-v17 --source PATH --destination PATH\n\nWith no arguments, serve MCP over stdio using DICTUM_DATABASE.\nDashboard serves the read-only localhost UI on 127.0.0.1 (default port 3000; 0 selects a free port) using the same database.\nRebuild replays the internal event log into empty projections atomically; a failure leaves the database usable.\nImport-v17 writes a versioned baseline into a new file, preserves the read-only source, and verifies rebuild equality.\nOnly the current schema is supported; other versions are rejected without modification.";
+const USAGE: &str = "Usage: dictum-mcp\n       dictum-mcp dashboard [--port PORT]\n       dictum-mcp rebuild [--database PATH]\n       dictum-mcp import-v17 --source PATH --destination PATH\n       dictum-mcp watch-task --database PATH --project-id ID --task-id ID [--after-comment-id ID|start]\n\nWith no arguments, serve MCP over stdio using DICTUM_DATABASE.\nDashboard serves the read-only localhost UI on 127.0.0.1 (default port 3000; 0 selects a free port) using the same database.\nRebuild replays the internal event log into empty projections atomically; a failure leaves the database usable.\nImport-v17 writes a versioned baseline into a new file, preserves the read-only source, and verifies rebuild equality.\nWatch-task opens an existing database read-only and streams flushed JSON notices for one task every two seconds; --after-comment-id surfaces comments after a cursor at attach, or use start for all comments.\nOnly the current schema is supported; other versions are rejected without modification.";
 
 fn database_path() -> PathBuf {
     env::var_os("DICTUM_DATABASE")
@@ -22,6 +28,7 @@ async fn main() -> Result<()> {
         Some("dashboard") => run_dashboard(&arguments[1..]).await,
         Some("rebuild") => run_rebuild(&arguments[1..]),
         Some("import-v17") => run_import(&arguments[1..]),
+        Some("watch-task") => run_watch(&arguments[1..]),
         Some("--help" | "-h") => {
             println!("{USAGE}");
             Ok(())
@@ -33,6 +40,80 @@ async fn main() -> Result<()> {
 fn path_option(flag: &str, value: Option<&OsString>) -> Result<PathBuf> {
     let value = value.with_context(|| format!("{flag} requires a path"))?;
     Ok(PathBuf::from(value))
+}
+
+fn id_option(flag: &str, value: Option<&OsString>) -> Result<Id> {
+    let value = value.with_context(|| format!("{flag} requires an ID"))?;
+    let value = value
+        .to_str()
+        .with_context(|| format!("{flag} must be UTF-8"))?;
+    value
+        .parse()
+        .with_context(|| format!("invalid {flag} {value}: expected a canonical lowercase UUIDv7"))
+}
+
+fn run_watch(arguments: &[OsString]) -> Result<()> {
+    let mut database = None;
+    let mut project_id = None;
+    let mut task_id = None;
+    let mut cursor = None;
+    let mut arguments = arguments.iter();
+    while let Some(flag) = arguments.next() {
+        match flag.to_str() {
+            Some("--help" | "-h") => {
+                println!("{USAGE}");
+                return Ok(());
+            }
+            Some("--database") => {
+                if database.is_some() {
+                    bail!("watch-task --database was supplied more than once");
+                }
+                database = Some(path_option("watch-task --database", arguments.next())?);
+            }
+            Some("--project-id") => {
+                if project_id.is_some() {
+                    bail!("watch-task --project-id was supplied more than once");
+                }
+                project_id = Some(id_option("watch-task --project-id", arguments.next())?);
+            }
+            Some("--task-id") => {
+                if task_id.is_some() {
+                    bail!("watch-task --task-id was supplied more than once");
+                }
+                task_id = Some(id_option("watch-task --task-id", arguments.next())?);
+            }
+            Some("--after-comment-id") => {
+                if cursor.is_some() {
+                    bail!("watch-task --after-comment-id was supplied more than once");
+                }
+                let value = arguments
+                    .next()
+                    .with_context(
+                        || "watch-task --after-comment-id requires a UUIDv7 comment ID or start",
+                    )?
+                    .to_str()
+                    .context("watch-task --after-comment-id must be UTF-8")?;
+                cursor = Some(if value == "start" {
+                    Cursor::Start
+                } else {
+                    Cursor::After(value.parse().with_context(|| {
+                        format!(
+                            "invalid --after-comment-id {value}: expected a canonical lowercase UUIDv7 or start"
+                        )
+                    })?)
+                });
+            }
+            _ => bail!(
+                "unknown watch-task option {}; {USAGE}",
+                flag.to_string_lossy()
+            ),
+        }
+    }
+    let database = database.context("watch-task requires --database")?;
+    let project_id = project_id.context("watch-task requires --project-id")?;
+    let task_id = task_id.context("watch-task requires --task-id")?;
+    watch::run(&database, project_id, task_id, cursor)
+        .with_context(|| format!("watch-task failed for {}", database.display()))
 }
 
 fn run_rebuild(arguments: &[OsString]) -> Result<()> {

@@ -500,6 +500,46 @@ parameters and return `next_before_id`, following the MCP pagination contract.
 The committed frontend bundle is embedded in the binary. Normal builds and use
 need no Node.js, frontend server, external fonts, or remote services.
 
+## Watch a task from Claude Code Monitor
+
+`watch-task` streams compact JSON notices for one existing task while MCP clients
+and the dashboard write to the same database:
+
+```sh
+target/release/dictum-mcp watch-task \
+  --database /absolute/path/to/shared/dictum.sqlite3 \
+  --project-id PROJECT_ID \
+  --task-id TASK_ID
+```
+
+It opens the database read-only, never creates or migrates it, and polls the
+scoped task every two seconds. Attach writes one flushed line:
+
+```json
+{"event":"attach","project_id":"PROJECT_ID","task_id":"TASK_ID","task_revision":1,"status":"todo","latest_comment_id":null,"comment_head_changed":false,"status_changed":false,"progress_changed":false}
+```
+
+With `--after-comment-id COMMENT_ID`, the attach line sets `comment_head_changed`
+when newer comments exist. With `--after-comment-id start`, it sets the flag when
+any comments exist. The notice carries the latest ID even for large backlogs.
+Each later poll that changes the comment head, status, or progress emits at most
+one line. Status and progress reflect the latest values sampled at each poll.
+Use `list_task_comments` for comment bodies and `get_context` for current progress.
+A watch includes comments on the selected task only.
+
+In an interactive Claude Code lead session, start one native Monitor watch with
+this command. On a fresh watch without a resume flag, save the attach head as the
+starting cursor. When `comment_head_changed` is true, page through
+`list_task_comments` from the newest page back to that cursor or the end of
+history. Deduplicate by comment ID and advance the cursor after handling the
+comments. When Monitor ends, rearm with the last handled ID or with
+`--after-comment-id start` if the cursor is still null. Use native handbacks for
+worker coordination and include the ID when referring to a comment on the watched
+task. For a review handoff, write an execution comment that explicitly says the
+implementation is ready for review and names the artifact, checks, results, and
+any limitations. Read the evidence before starting an authorized review.
+Diagnostics use stderr.
+
 ## Development
 
 ```sh

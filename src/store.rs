@@ -19,9 +19,9 @@ use std::{
     time::Duration,
 };
 
-const SCHEMA_VERSION: i64 = 18;
+pub(crate) const SCHEMA_VERSION: i64 = 18;
 const IMPORT_SCHEMA_VERSION: i64 = 17;
-const APPLICATION_ID: i64 = 0x4449_4354; // DICT
+pub(crate) const APPLICATION_ID: i64 = 0x4449_4354; // DICT
 const SCHEMA: &str = include_str!("schema.sql");
 
 #[derive(Debug, thiserror::Error)]

@@ -3,6 +3,8 @@
 // Each integration target uses a different subset of this shared facade.
 #![allow(dead_code)]
 
+pub mod dashboard;
+
 use std::{path::Path, time::Duration};
 
 use anyhow::{Context, Result, ensure};
