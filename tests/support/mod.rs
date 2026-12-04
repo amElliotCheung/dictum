@@ -49,7 +49,6 @@ pub fn translate_call(name: &str, input: Value) -> (String, Value) {
                     "priority",
                     "context_source_ids",
                     "prerequisite_task_ids",
-                    "completion_task_ids",
                 ]
             )}}),
         ),

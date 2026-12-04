@@ -114,7 +114,7 @@ task details. Priority does not change lifecycle or dependency gates.
 Task creation records the brief; execution still needs authorization from the
 human. Append execution evidence and output Source links with
 `record_task_comment.execution_result`. A one-time task can be marked `done` only
-after all dependency gates are satisfied and at least one successful execution
+after all prerequisites are done and at least one successful execution
 comment exists. Comments never change lifecycle; update the brief or status
 directly with `write_task` when work changes.
 Mutable project, task and source updates require the latest `expected_revision`. See
@@ -155,7 +155,7 @@ Change fields for each write tool:
 | Tool | Fields |
 | --- | --- |
 | `write_project` | `description`, `promoted_decision_ids` |
-| `write_task` | `title`, `problem_or_goal`, `design`, `alternatives_rejected`, `progress`, `trigger_event`, `acceptance_criteria`, `status`, `priority`, `parent_task_id`, `topics`, `context_source_ids`, `prerequisite_task_ids`, `completion_task_ids` |
+| `write_task` | `title`, `problem_or_goal`, `design`, `alternatives_rejected`, `progress`, `trigger_event`, `acceptance_criteria`, `status`, `priority`, `parent_task_id`, `topics`, `context_source_ids`, `prerequisite_task_ids` |
 | `write_source` | `name`, `description`, `content`, `locator`, `context_policy`, `action_instruction`, `action`, `topics` |
 
 Text fields accept ordered snippet changes; a typed replacement cannot mix with
@@ -382,6 +382,18 @@ and rationale, including the reasons that apply now. Supersession follows explic
 links; the server does not infer that independently created decisions address
 the same question.
 
+## Task prerequisites
+
+Use `prerequisite_task_ids` on task creation or updates to require other tasks
+to be `done` before this task starts. The same prerequisites must be done before
+marking the task `done` or recording a success/no-change execution comment.
+`dependency_state` reports `unmet_prerequisite_task_ids` and `ready_to_start`;
+readiness means a one-time `todo` task with all prerequisites done.
+
+Prerequisites stay within the project, target one-time tasks, and reject self-links
+and cycles. Recurring tasks may depend on one-time tasks. Dependencies do not
+automatically change lifecycle.
+
 ## Subtasks
 
 Create a direct subtask by supplying `parent_task_id` to `write_task` create. Parent and
@@ -397,8 +409,8 @@ repeating shared content. `get_context` with a subtask ID returns it and its com
 In a `write_task` update, an omitted parent preserves it, null detaches it, and an ID
 reparents the task. A task with children cannot itself become a subtask. In
 `list_tasks`, omitted `parent_task_id` lists all tasks, null lists roots, and an ID
-lists direct children. Hierarchy organizes work; add explicit dependencies when
-children must finish before a parent can finish.
+lists direct children. Hierarchy organizes work. Add explicit prerequisites
+when children must finish before a parent starts.
 
 ## Versioned comments and execution reports
 
@@ -424,8 +436,8 @@ Call `record_task_comment` with the task version you actually read:
 Omit `execution_result` for ordinary discussion. Its outcomes are `success`,
 `no_change`, and `failure`; the comment body supplies evidence. Both task kinds
 may record already-performed work, including while recurring work is paused.
-Success/no-change requires satisfied start and completion dependencies. A failure
-can report unmet gates. Output IDs must belong to the same project; source
+Success/no-change requires all prerequisite tasks to be done. A failure can
+report unmet prerequisites. Output IDs must belong to the same project; source
 contents remain mutable rather than becoming snapshots.
 
 Every comment, with or without `execution_result`, must help later humans or
@@ -560,13 +572,15 @@ npm ci
 npm run build
 ```
 
-Only schema v18 is supported. Startup rejects other versions without modifying
+Only schema v19 is supported. Startup rejects other versions without modifying
 them. Preserve an older database and use a fresh path such as
-`.dictum/dictum-v18.sqlite3`. To carry a populated v17 database forward, run
+`.dictum/dictum-v19.sqlite3`. To carry a populated v17 database forward, run
 `dictum-mcp import-v17 --source OLD --destination NEW`. It reads a consistent
-snapshot of the source and publishes a new database after verifying that replay
-reproduces the imported projections. `dictum-mcp rebuild --database PATH`
-replays the internal event log into empty projections atomically; a failed
+snapshot of the source and publishes a new v19 database after verifying that
+replay reproduces the imported projections. Legacy completion dependencies and
+unknown dependency kinds are rejected, preserving the source and leaving the
+destination unpublished. No v18 importer is provided.
+`dictum-mcp rebuild --database PATH` replays the internal event log into empty projections atomically; a failed
 rebuild rolls back and leaves the database usable. The event log is internal:
 neither MCP nor the dashboard exposes events or replay.
 

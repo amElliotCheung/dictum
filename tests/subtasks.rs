@@ -64,7 +64,7 @@ fn subtask_context_has_the_full_current_parent_without_inheriting_its_records() 
     assert_eq!(current["recent_comments"], json!([]));
     assert_eq!(child["context_source_ids"], json!([]));
     assert_eq!(child["prerequisite_task_ids"], json!([]));
-    assert_eq!(child["completion_task_ids"], json!([]));
+    assert!(child.get("completion_task_ids").is_none());
     assert!(context(&client, &parent)["parent_task"].is_null());
     let revised = update(
         &client,

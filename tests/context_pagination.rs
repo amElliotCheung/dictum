@@ -854,7 +854,7 @@ fn project_and_task_contexts_remain_complete_read_only_and_persisted() {
     let updated = call(
         &client,
         "update_task",
-        json!({"task_id": original["id"], "expected_revision": 1, "prerequisite_task_ids": [dependency["id"]], "completion_task_ids": [dependency["id"]], "progress": "A later dependency now blocks the next execution."}),
+        json!({"task_id": original["id"], "expected_revision": 1, "prerequisite_task_ids": [dependency["id"]], "progress": "A later dependency now blocks the next execution."}),
     );
     let failure = call(
         &client,
@@ -898,7 +898,7 @@ fn project_and_task_contexts_remain_complete_read_only_and_persisted() {
     assert_eq!(task_context["parent_task"], parent);
     assert_eq!(
         task_context["dependency_state"],
-        json!({"ready_to_start": false, "unmet_prerequisite_task_ids": [dependency["id"]], "unmet_completion_task_ids": [dependency["id"]]})
+        json!({"ready_to_start": false, "unmet_prerequisite_task_ids": [dependency["id"]]})
     );
     let mut task_sources = always;
     task_sources.push(linked);

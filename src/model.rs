@@ -187,7 +187,6 @@ pub struct Task {
     pub progress: Option<String>,
     pub context_source_ids: Vec<Id>,
     pub prerequisite_task_ids: Vec<Id>,
-    pub completion_task_ids: Vec<Id>,
     /// Task version, advanced only by update_task; comments retain their targeted version.
     pub revision: i64,
     pub created_at: String,
@@ -196,10 +195,9 @@ pub struct Task {
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct DependencyState {
-    /// A todo task whose before_start dependencies are all done.
+    /// A one-time todo task whose prerequisites are all done.
     pub ready_to_start: bool,
     pub unmet_prerequisite_task_ids: Vec<Id>,
-    pub unmet_completion_task_ids: Vec<Id>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -362,8 +360,6 @@ pub struct CreateTask {
     pub context_source_ids: Vec<Id>,
     #[serde(default)]
     pub prerequisite_task_ids: Vec<Id>,
-    #[serde(default)]
-    pub completion_task_ids: Vec<Id>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -865,16 +861,6 @@ pub enum TaskChange {
         new_value: Vec<Id>,
     },
     PrerequisiteTaskIds {
-        #[serde(
-            default,
-            deserialize_with = "present",
-            skip_serializing_if = "Option::is_none"
-        )]
-        #[schemars(with = "Vec<Id>")]
-        old_value: Option<Vec<Id>>,
-        new_value: Vec<Id>,
-    },
-    CompletionTaskIds {
         #[serde(
             default,
             deserialize_with = "present",

@@ -422,13 +422,13 @@ fn historical_execution_uses_current_dependency_gates_and_success_still_allows_d
     let database = directory.path().join("historical-gates.sqlite3");
     let client = Project::open(&database).unwrap();
     let original = task(&client, "Versioned task", "one_time");
-    let gate = task(&client, "Completion gate", "one_time");
+    let gate = task(&client, "Start prerequisite", "one_time");
     let gated = call(
         &client,
         "update_task",
         json!({
             "task_id": original["id"], "expected_revision": original["revision"],
-            "completion_task_ids": [gate["id"]], "design": "A later design adds an explicit completion gate."
+            "prerequisite_task_ids": [gate["id"]], "design": "A later design adds an explicit start prerequisite."
         }),
     );
     rejected(
@@ -437,7 +437,7 @@ fn historical_execution_uses_current_dependency_gates_and_success_still_allows_d
         "record_task_comment",
         json!({
             "task_id": original["id"], "task_revision": original["revision"],
-            "body": "Historical success cannot bypass the current completion gate.", "execution_result": {"outcome": "success"}
+            "body": "Historical success cannot bypass the current prerequisite.", "execution_result": {"outcome": "success"}
         }),
     );
     comment(
@@ -450,7 +450,7 @@ fn historical_execution_uses_current_dependency_gates_and_success_still_allows_d
     comment(
         &client,
         &gate,
-        "Completion gate checks passed.",
+        "Prerequisite checks passed.",
         Some("success"),
         None,
     );
@@ -588,7 +588,7 @@ fn schema_v5_is_rejected_without_changing_its_data_schema_or_file() {
     let error = String::from_utf8(output.stderr).unwrap();
     assert!(error.contains("version 5"), "unexpected error: {error}");
     assert!(
-        error.contains("expected schema version 18"),
+        error.contains("expected schema version 19"),
         "unexpected error: {error}"
     );
     assert_eq!(std::fs::read(&database).unwrap(), before);
@@ -610,7 +610,7 @@ fn schema_v5_is_rejected_without_changing_its_data_schema_or_file() {
 
 #[test]
 fn recent_unsupported_versions_are_rejected_without_changing_existing_records() {
-    for version in [8, 9, 10, 11, 12, 13, 14, 15, 16] {
+    for version in [8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18] {
         let directory = tempfile::tempdir().unwrap();
         let database = directory
             .path()
@@ -662,7 +662,7 @@ fn recent_unsupported_versions_are_rejected_without_changing_existing_records() 
                 "unexpected error: {error}"
             );
             assert!(
-                error.contains("expected schema version 18"),
+                error.contains("expected schema version 19"),
                 "unexpected error: {error}"
             );
             assert_eq!(std::fs::read(&database).unwrap(), before);

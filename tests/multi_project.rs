@@ -507,11 +507,7 @@ fn every_existing_tool_requires_a_known_explicit_project_without_side_effects() 
         input["project_id"] = json!(scope);
         rejected_without_mutation(&client, &database, name, input);
     }
-    for field in [
-        "context_source_ids",
-        "prerequisite_task_ids",
-        "completion_task_ids",
-    ] {
+    for field in ["context_source_ids", "prerequisite_task_ids"] {
         let mut patch = json!({"project_id": scope, "task_id": task["id"], "expected_revision": task["revision"], "title": "Unknown link must roll back"});
         patch[field] = json!(["ffffffff-ffff-7fff-bfff-ffffffffffff"]);
         rejected_without_mutation(&client, &database, "update_task", patch);
@@ -553,7 +549,7 @@ fn projects_isolate_records_links_context_actions_and_supersession_across_client
         let prerequisite = scoped(client, scope, "create_task", brief());
         let mut input = brief();
         input["context_source_ids"] = json!([external["id"]]);
-        input["completion_task_ids"] = json!([prerequisite["id"]]);
+        input["prerequisite_task_ids"] = json!([prerequisite["id"]]);
         input["priority"] = json!(if scope == &a { "low" } else { "high" });
         let task = scoped(client, scope, "create_task", input);
         records.push((always, external, decision, prerequisite, task));
@@ -590,11 +586,7 @@ fn projects_isolate_records_links_context_actions_and_supersession_across_client
             rejected_without_mutation(&first, &database, name, input);
         }
     }
-    for field in [
-        "context_source_ids",
-        "prerequisite_task_ids",
-        "completion_task_ids",
-    ] {
+    for field in ["context_source_ids", "prerequisite_task_ids"] {
         let foreign_id = if field.contains("source") {
             &b_external["id"]
         } else {
@@ -647,7 +639,7 @@ fn projects_isolate_records_links_context_actions_and_supersession_across_client
         );
         assert_eq!(context["current_decisions"], json!([decision]));
         assert_eq!(
-            context["dependency_state"]["unmet_completion_task_ids"],
+            context["dependency_state"]["unmet_prerequisite_task_ids"],
             json!([dependency["id"]])
         );
         assert_eq!(
@@ -831,13 +823,9 @@ fn ready_filter_is_project_scoped_and_only_reports_startable_todo_tasks() {
         let mut start_blocked = brief();
         start_blocked["prerequisite_task_ids"] = json!([prerequisite["id"]]);
         scoped(&client, scope, "create_task", start_blocked);
-        let mut completion_blocked = brief();
-        completion_blocked["completion_task_ids"] = json!([prerequisite["id"]]);
-        let completion_blocked = scoped(&client, scope, "create_task", completion_blocked);
         expected.push(BTreeSet::from([
             ready["id"].as_str().unwrap().to_owned(),
             prerequisite["id"].as_str().unwrap().to_owned(),
-            completion_blocked["id"].as_str().unwrap().to_owned(),
         ]));
     }
     for (scope, expected) in [&a, &b].into_iter().zip(expected) {
@@ -887,10 +875,19 @@ fn database_foreign_keys_also_prevent_cross_project_relationships() {
     connection
         .pragma_update(None, "foreign_keys", "ON")
         .unwrap();
+    let dependency_columns = connection
+        .prepare("PRAGMA table_info(task_dependencies)")
+        .unwrap()
+        .query_map([], |row| row.get::<_, String>(1))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    assert_eq!(
+        dependency_columns,
+        ["project_id", "task_id", "depends_on_task_id"]
+    );
     assert!(connection.execute("INSERT INTO task_context_sources (project_id, task_id, source_id) VALUES (?1, ?2, ?3)", rusqlite::params![a, a_task["id"].as_str().unwrap().to_owned(), b_source["id"].as_str().unwrap().to_owned()]).is_err());
-    for kind in ["before_start", "before_done"] {
-        assert!(connection.execute("INSERT INTO task_dependencies (project_id, task_id, depends_on_task_id, kind) VALUES (?1, ?2, ?3, ?4)", rusqlite::params![a, a_task["id"].as_str().unwrap().to_owned(), b_task["id"].as_str().unwrap().to_owned(), kind]).is_err());
-    }
+    assert!(connection.execute("INSERT INTO task_dependencies (project_id, task_id, depends_on_task_id) VALUES (?1, ?2, ?3)", rusqlite::params![a, a_task["id"].as_str().unwrap().to_owned(), b_task["id"].as_str().unwrap().to_owned()]).is_err());
     assert!(connection.execute("INSERT INTO decisions (id, project_id, statement, rationale, supersedes_id, created_at) VALUES ('ffffffff-ffff-7fff-bfff-ffffffffffff', ?1, 'Foreign replacement', 'Fixture', ?2, '2026-01-01T00:00:00Z')", rusqlite::params![a, b_decision["id"].as_str().unwrap().to_owned()]).is_err());
     assert!(connection.execute("INSERT INTO project_promoted_decisions (project_id, decision_id, position) VALUES (?1, ?2, 0)", rusqlite::params![a, b_decision["id"].as_str().unwrap()]).is_err());
     assert_eq!(snapshot(&database), before);
@@ -1126,11 +1123,7 @@ fn every_id_input_rejects_numbers_malformed_and_non_v7_strings_without_mutation(
             input[field] = invalid.clone();
             rejected_without_mutation(&client, &database, name, input);
         }
-        for field in [
-            "context_source_ids",
-            "prerequisite_task_ids",
-            "completion_task_ids",
-        ] {
+        for field in ["context_source_ids", "prerequisite_task_ids"] {
             let mut input = brief();
             input["project_id"] = json!(scope);
             input[field] = json!([invalid]);

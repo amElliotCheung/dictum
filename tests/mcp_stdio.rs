@@ -217,10 +217,12 @@ async fn workflow(discover: bool) -> Result<()> {
             "\"next_action_at\"",
             "\"ActionTrigger\"",
             "\"trigger\"",
+            "\"completion_task_ids\"",
+            "\"unmet_completion_task_ids\"",
         ] {
             assert!(
                 !serialized.contains(removed),
-                "removed source schema {removed} in {}",
+                "removed schema {removed} in {}",
                 tool.name
             );
         }
@@ -414,7 +416,7 @@ async fn workflow(discover: bool) -> Result<()> {
     let project_id = project["id"].as_str().unwrap().to_owned();
     let connection = rusqlite::Connection::open(&database)?;
     let version: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-    assert_eq!(version, 18);
+    assert_eq!(version, 19);
     let tables = connection
         .prepare("SELECT name FROM sqlite_schema WHERE type = 'table' ORDER BY name")?
         .query_map([], |row| row.get::<_, String>(0))?
@@ -645,7 +647,7 @@ async fn workflow(discover: bool) -> Result<()> {
             "title": "Implement feature", "problem_or_goal": "Build a working feature",
             "design": "Use conventions and channel context; write a result document",
             "acceptance_criteria": ["Behavior matches the design", "Verification task done"],
-            "context_source_ids": [external["id"]], "completion_task_ids": [verification["id"]]
+            "context_source_ids": [external["id"]], "prerequisite_task_ids": [verification["id"]]
         }),
     )
     .await?;
@@ -658,7 +660,7 @@ async fn workflow(discover: bool) -> Result<()> {
         json!({"ready_to_start": true}),
     )
     .await?;
-    assert_eq!(tasks["tasks"].as_array().unwrap().len(), 2);
+    assert_eq!(tasks["tasks"].as_array().unwrap().len(), 1);
     assert!(
         tasks["tasks"]
             .as_array()
@@ -690,29 +692,67 @@ async fn workflow(discover: bool) -> Result<()> {
         full_content
     );
     assert_eq!(
-        context["dependency_state"]["unmet_completion_task_ids"],
+        context["dependency_state"]["unmet_prerequisite_task_ids"],
         json!([verification["id"]])
     );
 
-    let running = scoped_call(
+    assert!(task.get("completion_task_ids").is_none());
+    assert!(
+        context["dependency_state"]
+            .get("unmet_completion_task_ids")
+            .is_none()
+    );
+    let rejected_start = scoped_raw(
         &client,
         &project_id,
         "update_task",
-        json!({
-            "task_id": task["id"], "expected_revision": task["revision"], "status": "in_progress"
-        }),
-    )
-    .await?;
-    let rejected = scoped_raw(
-        &client,
-        &project_id,
-        "update_task",
-        json!({
-            "task_id": task["id"], "expected_revision": running["revision"], "status": "done"
-        }),
-    )
-    .await?;
-    assert_eq!(rejected.is_error, Some(true));
+        json!({"task_id": task["id"], "expected_revision": task["revision"], "status": "in_progress"}),
+    ).await?;
+    assert_eq!(rejected_start.is_error, Some(true));
+
+    let events_before: i64 = rusqlite::Connection::open(&database)?.query_row(
+        "SELECT count(*) FROM events",
+        [],
+        |row| row.get(0),
+    )?;
+    for (name, input) in [
+        (
+            "create_task",
+            json!({"title": "Removed completion field", "problem_or_goal": "Reject removed inputs", "design": "Use prerequisite relationships", "acceptance_criteria": ["The whole write is rejected"], "topics": ["Must not be allocated"], "completion_task_ids": []}),
+        ),
+        (
+            "update_task",
+            json!({"task_id": task["id"], "expected_revision": task["revision"], "title": "Must not change", "topics": ["Must not be allocated"], "completion_task_ids": []}),
+        ),
+    ] {
+        match scoped_raw(&client, &project_id, name, input).await {
+            Ok(rejected) => assert_eq!(
+                rejected.is_error,
+                Some(true),
+                "{name} accepted removed completion field"
+            ),
+            Err(error) => assert!(
+                error.to_string().contains("completion_task_ids"),
+                "unexpected {name} error: {error}"
+            ),
+        }
+    }
+    let events_after: i64 = rusqlite::Connection::open(&database)?.query_row(
+        "SELECT count(*) FROM events",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(events_after, events_before);
+    assert_eq!(
+        scoped_call(
+            &client,
+            &project_id,
+            "get_context",
+            json!({"task_id": task["id"]})
+        )
+        .await?,
+        context
+    );
 
     let edited = scoped_call(&client, &project_id, "update_source", json!({
         "source_id": external["id"], "expected_revision": external["revision"], "description": "Project team context"
@@ -743,6 +783,26 @@ async fn workflow(discover: bool) -> Result<()> {
     scoped_call(&client, &project_id, "update_task", json!({
         "task_id": verification["id"], "expected_revision": verification_result["task_revision"], "status": "done"
     })).await?;
+    let running = scoped_call(
+        &client,
+        &project_id,
+        "update_task",
+        json!({
+            "task_id": task["id"], "expected_revision": task["revision"], "status": "in_progress"
+        }),
+    )
+    .await?;
+    let rejected = scoped_raw(
+        &client,
+        &project_id,
+        "update_task",
+        json!({
+            "task_id": task["id"], "expected_revision": running["revision"], "status": "done"
+        }),
+    )
+    .await?;
+    assert_eq!(rejected.is_error, Some(true));
+
     let feature_result = scoped_call(
         &client,
         &project_id,

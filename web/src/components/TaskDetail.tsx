@@ -95,11 +95,8 @@ function TaskContent({ context, tasks, onOpenTask }: { context: TaskContext; tas
       <Section title="Brief"><TaskBrief task={task} /></Section>
       {task.parent_task_id === null ? <Subtasks projectId={task.project_id} taskId={task.id} tasks={tasks} onOpenTask={onOpenTask} /> : null}
       <Section title="Dependencies">
-        <div className="grid gap-4 sm:grid-cols-2">
-          <DependencyGroup title="Before start" ids={task.prerequisite_task_ids} unmet={dependency_state.unmet_prerequisite_task_ids} tasks={tasks} onOpenTask={onOpenTask} />
-          <DependencyGroup title={task.kind === 'recurring' ? 'Before success' : 'Before done'} ids={task.completion_task_ids} unmet={dependency_state.unmet_completion_task_ids} tasks={tasks} onOpenTask={onOpenTask} />
-        </div>
-        <p className="mt-3 text-xs text-muted-foreground">{task.kind === 'recurring' ? 'All dependencies must be done before recording success or no change; failure reports remain allowed.' : dependency_state.ready_to_start ? 'Ready to start: all before-start gates are done. Completion gates still apply before done.' : 'Lifecycle status and dependency readiness are separate. A todo task can still be blocked by its before-start gates.'}</p>
+        <DependencyGroup title="Before start" ids={task.prerequisite_task_ids} unmet={dependency_state.unmet_prerequisite_task_ids} tasks={tasks} onOpenTask={onOpenTask} />
+        <p className="mt-3 text-xs text-muted-foreground">{task.kind === 'recurring' ? 'All prerequisites must be done before recording success or no change; failure reports remain allowed.' : dependency_state.ready_to_start ? 'Ready to start: all prerequisites are done.' : 'Lifecycle status and dependency readiness are separate. A todo task can still be blocked by its prerequisites.'}</p>
       </Section>
       <TaskComments context={context} />
       <Section title="Current decisions">

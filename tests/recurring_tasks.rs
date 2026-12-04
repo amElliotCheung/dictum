@@ -676,24 +676,25 @@ fn kinds_lifecycles_triggers_and_filters_remain_distinct() {
 }
 
 #[test]
-fn recurring_tasks_cannot_be_dependency_targets_and_success_obeys_all_ordinary_gates() {
+fn recurring_tasks_cannot_be_dependency_targets_and_success_obeys_all_prerequisites() {
     let directory = tempfile::tempdir().unwrap();
     let database = directory.path().join("dependencies.sqlite3");
     let client = Project::open(&database).unwrap();
     let target = create(&client, "Never completes", "recurring");
     for kind in ["one_time", "recurring"] {
         let owner = create(&client, "Dependency owner", kind);
-        for field in ["prerequisite_task_ids", "completion_task_ids"] {
-            let mut input = brief("Invalid dependency", kind);
-            input[field] = json!([target["id"]]);
-            rejected(&client, &database, "create_task", input);
-            let mut patch = json!({"title": "Invalid relationship must roll back"});
-            patch[field] = json!([target["id"]]);
-            rejected_update(&client, &database, &owner, patch);
-        }
+        let mut input = brief("Invalid dependency", kind);
+        input["prerequisite_task_ids"] = json!([target["id"]]);
+        rejected(&client, &database, "create_task", input);
+        rejected_update(
+            &client,
+            &database,
+            &owner,
+            json!({"title": "Invalid relationship must roll back", "prerequisite_task_ids": [target["id"]]}),
+        );
     }
     let start_gate = create(&client, "Approve start", "one_time");
-    let finish_gate = create(&client, "Complete verification", "one_time");
+    let verification_gate = create(&client, "Complete verification", "one_time");
     let output = source(
         &client,
         "Blocked report",
@@ -701,18 +702,13 @@ fn recurring_tasks_cannot_be_dependency_targets_and_success_obeys_all_ordinary_g
     );
     for kind in ["one_time", "recurring"] {
         let mut input = brief("Gated report", kind);
-        input["prerequisite_task_ids"] = json!([start_gate["id"]]);
-        input["completion_task_ids"] = json!([finish_gate["id"]]);
+        input["prerequisite_task_ids"] = json!([start_gate["id"], verification_gate["id"]]);
         let task = call(&client, "create_task", input);
         let initial_status = task["status"].clone();
         let state = context(&client, &task);
         assert_eq!(
             state["dependency_state"]["unmet_prerequisite_task_ids"],
-            json!([start_gate["id"]])
-        );
-        assert_eq!(
-            state["dependency_state"]["unmet_completion_task_ids"],
-            json!([finish_gate["id"]])
+            json!([start_gate["id"], verification_gate["id"]])
         );
         for outcome in ["success", "no_change"] {
             rejected(
@@ -751,26 +747,26 @@ fn recurring_tasks_cannot_be_dependency_targets_and_success_obeys_all_ordinary_g
         let task = context(&client, task)["task"].clone();
         assert_eq!(
             context(&client, &task)["dependency_state"]["unmet_prerequisite_task_ids"],
-            json!([])
+            json!([verification_gate["id"]])
         );
         for outcome in ["success", "no_change"] {
             rejected(
                 &client,
                 &database,
                 "record_task_comment",
-                json!({"task_id": task["id"], "task_revision": task["revision"], "body": "Completion gate is still unmet.", "execution_result": {"outcome": outcome}}),
+                json!({"task_id": task["id"], "task_revision": task["revision"], "body": "The remaining prerequisite is still unmet.", "execution_result": {"outcome": outcome}}),
             );
         }
     }
     record(
         &client,
-        &finish_gate,
+        &verification_gate,
         "success",
         "Final revision tested: checks passed.",
         &[],
     );
-    let finish_gate = context(&client, &finish_gate)["task"].clone();
-    update(&client, &finish_gate, json!({"status": "done"}));
+    let verification_gate = context(&client, &verification_gate)["task"].clone();
+    update(&client, &verification_gate, json!({"status": "done"}));
     for task in &gated {
         let task = context(&client, task)["task"].clone();
         let initial_status = task["status"].clone();
@@ -778,7 +774,7 @@ fn recurring_tasks_cannot_be_dependency_targets_and_success_obeys_all_ordinary_g
             &client,
             &task,
             "success",
-            "Both start and completion conditions are now satisfied.",
+            "All prerequisites are now satisfied.",
             &[],
         );
         let after_success = context(&client, &task);

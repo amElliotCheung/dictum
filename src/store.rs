@@ -19,7 +19,7 @@ use std::{
     time::Duration,
 };
 
-pub(crate) const SCHEMA_VERSION: i64 = 18;
+pub(crate) const SCHEMA_VERSION: i64 = 19;
 const IMPORT_SCHEMA_VERSION: i64 = 17;
 pub(crate) const APPLICATION_ID: i64 = 0x4449_4354; // DICT
 const SCHEMA: &str = include_str!("schema.sql");
@@ -307,10 +307,7 @@ impl Store {
             &transaction,
             &input.project_id,
             id,
-            input
-                .prerequisite_task_ids
-                .iter()
-                .chain(&input.completion_task_ids),
+            input.prerequisite_task_ids.iter(),
         )?;
         let payload = TaskPayload {
             task: TaskSnapshot {
@@ -333,7 +330,6 @@ impl Store {
                 topics: resolve_topics(&transaction, &input.project_id, &input.topics)?,
                 context_source_ids: sorted_ids(&input.context_source_ids),
                 prerequisite_task_ids: sorted_ids(&input.prerequisite_task_ids),
-                completion_task_ids: sorted_ids(&input.completion_task_ids),
             },
             text_edits: vec![],
             criterion_edits: vec![],
@@ -804,27 +800,6 @@ impl Store {
                     )?;
                     draft.prerequisite_task_ids = sorted_ids(new_value);
                 }
-                TaskChange::CompletionTaskIds {
-                    old_value,
-                    new_value,
-                } => {
-                    typed_change(&mut seen, "completion_task_ids")?;
-                    if old_value
-                        .as_ref()
-                        .is_some_and(|old| sorted_ids(old) != draft.completion_task_ids)
-                    {
-                        return invalid(
-                            "completion_task_ids old_value does not match the current links",
-                        );
-                    }
-                    validate_dependency_ids(
-                        &transaction,
-                        &input.project_id,
-                        task.id,
-                        new_value.iter(),
-                    )?;
-                    draft.completion_task_ids = sorted_ids(new_value);
-                }
             }
         }
         validate_parent(
@@ -878,12 +853,10 @@ impl Store {
                     "cannot finish task without a successful execution result; append success or no_change with record_task_comment",
                 );
             }
-            if !state.unmet_prerequisite_task_ids.is_empty()
-                || !state.unmet_completion_task_ids.is_empty()
-            {
+            if !state.unmet_prerequisite_task_ids.is_empty() {
                 return invalid(format!(
-                    "cannot finish task; unmet start dependencies: {:?}; unmet completion dependencies: {:?}",
-                    state.unmet_prerequisite_task_ids, state.unmet_completion_task_ids
+                    "cannot finish task; unmet prerequisite tasks: {:?}",
+                    state.unmet_prerequisite_task_ids
                 ));
             }
         }
@@ -917,12 +890,10 @@ impl Store {
             }
             if result.outcome != ActionOutcome::Failure {
                 let state = dependency_state(&transaction, &task)?;
-                if !state.unmet_prerequisite_task_ids.is_empty()
-                    || !state.unmet_completion_task_ids.is_empty()
-                {
+                if !state.unmet_prerequisite_task_ids.is_empty() {
                     return invalid(format!(
-                        "cannot record successful execution; unmet start dependencies: {:?}; unmet completion dependencies: {:?}",
-                        state.unmet_prerequisite_task_ids, state.unmet_completion_task_ids
+                        "cannot record successful execution; unmet prerequisite tasks: {:?}",
+                        state.unmet_prerequisite_task_ids
                     ));
                 }
             }
@@ -1529,7 +1500,7 @@ impl Store {
         dump_state(&connection)
     }
 
-    /// Import a populated v17 database into a new v18 file as per-project baseline
+    /// Import a v17 database without completion dependencies into a new v19 file as baseline
     /// events, then verify that replay reproduces every projection. The source is
     /// opened read-only and never modified; an existing destination is rejected.
     pub fn import_v17(source: &Path, destination: &Path) -> StoreResult<()> {
@@ -1799,15 +1770,7 @@ fn upsert_task(connection: &Connection, task: &TaskSnapshot) -> StoreResult<()> 
         connection,
         &task.project_id,
         task.id,
-        "before_start",
         &task.prerequisite_task_ids,
-    )?;
-    write_dependency_links(
-        connection,
-        &task.project_id,
-        task.id,
-        "before_done",
-        &task.completion_task_ids,
     )?;
     Ok(())
 }
@@ -1936,7 +1899,7 @@ fn readiness_scope(connection: &Connection, project_id: &Id, task_id: Id) -> Sto
 fn refresh_readiness(connection: &Connection, project_id: &Id, task_ids: &[Id]) -> StoreResult<()> {
     for &task_id in task_ids {
         let ready: bool = connection.query_row(
-            "SELECT EXISTS(SELECT 1 FROM tasks t WHERE t.id=?1 AND t.project_id=?2 AND t.kind='one_time' AND t.status='todo' AND NOT EXISTS(SELECT 1 FROM task_dependencies d JOIN tasks dependency ON dependency.id=d.depends_on_task_id AND dependency.project_id=d.project_id WHERE d.task_id=t.id AND d.project_id=t.project_id AND d.kind='before_start' AND dependency.status!='done'))",
+            "SELECT EXISTS(SELECT 1 FROM tasks t WHERE t.id=?1 AND t.project_id=?2 AND t.kind='one_time' AND t.status='todo' AND NOT EXISTS(SELECT 1 FROM task_dependencies d JOIN tasks dependency ON dependency.id=d.depends_on_task_id AND dependency.project_id=d.project_id WHERE d.task_id=t.id AND d.project_id=t.project_id AND dependency.status!='done'))",
             params![task_id, project_id],
             |row| row.get(0),
         )?;
@@ -1950,13 +1913,23 @@ fn refresh_readiness(connection: &Connection, project_id: &Id, task_ids: &[Id]) 
 
 fn refresh_all_readiness(connection: &Connection, project_id: &Id) -> StoreResult<()> {
     connection.execute(
-        "INSERT INTO task_readiness (project_id, task_id, ready_to_start) SELECT t.project_id, t.id, CASE WHEN t.kind='one_time' AND t.status='todo' AND NOT EXISTS(SELECT 1 FROM task_dependencies d JOIN tasks dependency ON dependency.id=d.depends_on_task_id AND dependency.project_id=d.project_id WHERE d.task_id=t.id AND d.project_id=t.project_id AND d.kind='before_start' AND dependency.status!='done') THEN 1 ELSE 0 END FROM tasks t WHERE t.project_id=?1 ON CONFLICT(project_id, task_id) DO UPDATE SET ready_to_start=excluded.ready_to_start",
+        "INSERT INTO task_readiness (project_id, task_id, ready_to_start) SELECT t.project_id, t.id, CASE WHEN t.kind='one_time' AND t.status='todo' AND NOT EXISTS(SELECT 1 FROM task_dependencies d JOIN tasks dependency ON dependency.id=d.depends_on_task_id AND dependency.project_id=d.project_id WHERE d.task_id=t.id AND d.project_id=t.project_id AND dependency.status!='done') THEN 1 ELSE 0 END FROM tasks t WHERE t.project_id=?1 ON CONFLICT(project_id, task_id) DO UPDATE SET ready_to_start=excluded.ready_to_start",
         [project_id],
     )?;
     Ok(())
 }
 
 fn read_v17(connection: &Connection) -> StoreResult<Vec<ProjectBaseline>> {
+    let unsupported_dependencies: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM task_dependencies WHERE kind != 'before_start')",
+        [],
+        |row| row.get(0),
+    )?;
+    if unsupported_dependencies {
+        return invalid(
+            "cannot import unsupported v17 task dependencies; only start prerequisites are supported",
+        );
+    }
     let projects = {
         let mut statement = connection.prepare("SELECT * FROM projects ORDER BY id")?;
         statement
@@ -2117,7 +2090,7 @@ fn dump_state(connection: &Connection) -> StoreResult<Value> {
         ),
         (
             "task_dependencies",
-            "SELECT project_id, task_id, depends_on_task_id, kind FROM task_dependencies ORDER BY task_id, kind, depends_on_task_id",
+            "SELECT project_id, task_id, depends_on_task_id FROM task_dependencies ORDER BY task_id, depends_on_task_id",
         ),
         (
             "task_comments",
@@ -2721,17 +2694,16 @@ fn write_dependency_links(
     connection: &Connection,
     project_id: &Id,
     task_id: Id,
-    kind: &str,
     ids: &[Id],
 ) -> StoreResult<()> {
     connection.execute(
-        "DELETE FROM task_dependencies WHERE task_id=?1 AND kind=?2 AND project_id=?3",
-        params![task_id, kind, project_id],
+        "DELETE FROM task_dependencies WHERE task_id=?1 AND project_id=?2",
+        params![task_id, project_id],
     )?;
     for &id in ids {
         connection.execute(
-            "INSERT INTO task_dependencies (task_id, depends_on_task_id, kind, project_id) VALUES (?1, ?2, ?3, ?4)",
-            params![task_id, id, kind, project_id],
+            "INSERT INTO task_dependencies (task_id, depends_on_task_id, project_id) VALUES (?1, ?2, ?3)",
+            params![task_id, id, project_id],
         )?;
     }
     Ok(())
@@ -2743,7 +2715,7 @@ fn reject_cycle(connection: &Connection, project_id: &Id, task_id: Id) -> StoreR
         params![task_id, project_id], |row| row.get(0),
     )?;
     if cycle {
-        invalid("task dependency would create a cycle across before_start/before_done links")
+        invalid("task dependency would create a cycle")
     } else {
         Ok(())
     }
@@ -2754,11 +2726,10 @@ fn linked_ids(
     project_id: &Id,
     sql: &str,
     task_id: Id,
-    kind: &str,
 ) -> StoreResult<Vec<Id>> {
     let mut statement = connection.prepare(sql)?;
     Ok(statement
-        .query_map(params![task_id, kind, project_id], |row| row.get(0))?
+        .query_map(params![task_id, project_id], |row| row.get(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
@@ -2785,7 +2756,6 @@ fn task_by_id(connection: &Connection, project_id: &Id, id: Id) -> StoreResult<T
                     progress: row.get("progress")?,
                     context_source_ids: vec![],
                     prerequisite_task_ids: vec![],
-                    completion_task_ids: vec![],
                     revision: row.get("revision")?,
                     created_at: row.get("created_at")?,
                     updated_at: row.get("updated_at")?,
@@ -2801,11 +2771,8 @@ fn task_by_id(connection: &Connection, project_id: &Id, id: Id) -> StoreResult<T
     task.context_source_ids = statement
         .query_map(params![id, project_id], |row| row.get(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    let dependency_sql = "SELECT depends_on_task_id FROM task_dependencies WHERE task_id=?1 AND kind=?2 AND project_id=?3 ORDER BY depends_on_task_id";
-    task.prerequisite_task_ids =
-        linked_ids(connection, project_id, dependency_sql, id, "before_start")?;
-    task.completion_task_ids =
-        linked_ids(connection, project_id, dependency_sql, id, "before_done")?;
+    let dependency_sql = "SELECT depends_on_task_id FROM task_dependencies WHERE task_id=?1 AND project_id=?2 ORDER BY depends_on_task_id";
+    task.prerequisite_task_ids = linked_ids(connection, project_id, dependency_sql, id)?;
     Ok(task)
 }
 
@@ -2837,7 +2804,6 @@ fn task_snapshot(task: &Task) -> TaskSnapshot {
             .collect(),
         context_source_ids: task.context_source_ids.clone(),
         prerequisite_task_ids: task.prerequisite_task_ids.clone(),
-        completion_task_ids: task.completion_task_ids.clone(),
     }
 }
 
@@ -2866,11 +2832,8 @@ fn source_snapshot(source: &Source) -> SourceSnapshot {
 }
 
 fn dependency_state(connection: &Connection, task: &Task) -> StoreResult<DependencyState> {
-    let sql = "SELECT d.depends_on_task_id FROM task_dependencies d JOIN tasks t ON d.depends_on_task_id=t.id WHERE d.task_id=?1 AND d.kind=?2 AND d.project_id=?3 AND t.project_id=?3 AND t.status!='done' ORDER BY d.depends_on_task_id";
-    let unmet_prerequisite_task_ids =
-        linked_ids(connection, &task.project_id, sql, task.id, "before_start")?;
-    let unmet_completion_task_ids =
-        linked_ids(connection, &task.project_id, sql, task.id, "before_done")?;
+    let sql = "SELECT d.depends_on_task_id FROM task_dependencies d JOIN tasks t ON d.depends_on_task_id=t.id WHERE d.task_id=?1 AND d.project_id=?2 AND t.project_id=?2 AND t.status!='done' ORDER BY d.depends_on_task_id";
+    let unmet_prerequisite_task_ids = linked_ids(connection, &task.project_id, sql, task.id)?;
     // Read the materialized projection; compute only if an older write predates it.
     let ready_to_start = connection
         .query_row(
@@ -2888,7 +2851,6 @@ fn dependency_state(connection: &Connection, task: &Task) -> StoreResult<Depende
     Ok(DependencyState {
         ready_to_start,
         unmet_prerequisite_task_ids,
-        unmet_completion_task_ids,
     })
 }
 

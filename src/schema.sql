@@ -122,10 +122,9 @@ CREATE TABLE task_dependencies (
     project_id TEXT NOT NULL REFERENCES projects(id),
     task_id TEXT NOT NULL,
     depends_on_task_id TEXT NOT NULL,
-    kind TEXT NOT NULL CHECK (kind IN ('before_start', 'before_done')),
     FOREIGN KEY (project_id, task_id) REFERENCES tasks(project_id, id),
     FOREIGN KEY (project_id, depends_on_task_id) REFERENCES tasks(project_id, id),
-    PRIMARY KEY (task_id, depends_on_task_id, kind),
+    PRIMARY KEY (task_id, depends_on_task_id),
     CHECK (task_id != depends_on_task_id)
 );
 

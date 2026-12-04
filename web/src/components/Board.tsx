@@ -393,7 +393,6 @@ function TaskCard({
         </span>
       ) : null}
       {dependencies.unmet_prerequisite_task_ids.length > 0 ||
-      dependencies.unmet_completion_task_ids.length > 0 ||
       (task.status === 'todo' && dependencies.ready_to_start) ||
       task.trigger_event ? (
         <span className="mt-2 flex flex-wrap gap-1">
@@ -403,14 +402,6 @@ function TaskCard({
               className="max-w-full break-all border-amber-300 bg-amber-50 text-amber-800"
             >
               Start blocked: {formatIds(dependencies.unmet_prerequisite_task_ids)}
-            </Badge>
-          ) : null}
-          {dependencies.unmet_completion_task_ids.length > 0 ? (
-            <Badge
-              variant="outline"
-              className="max-w-full break-all border-rose-300 bg-rose-50 text-rose-800"
-            >
-              {task.kind === 'recurring' ? 'Success blocked' : 'Done blocked'}: {formatIds(dependencies.unmet_completion_task_ids)}
             </Badge>
           ) : null}
           {task.status === 'todo' && dependencies.ready_to_start ? (

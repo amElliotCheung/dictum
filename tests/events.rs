@@ -201,6 +201,18 @@ fn consolidated_writes_append_one_event_and_rebuild_matches_mcp_and_http() {
 
     let event_ids = database_state(&database, "SELECT id FROM events ORDER BY id");
     assert_eq!(event_ids.len(), 7);
+    assert_eq!(
+        database_state(
+            &database,
+            "SELECT DISTINCT CAST(event_version AS TEXT) FROM events"
+        ),
+        ["2"]
+    );
+    assert!(
+        database_state(&database, "SELECT payload FROM events ORDER BY id")
+            .iter()
+            .all(|payload| !payload.contains("completion_task_ids"))
+    );
     let before_rejection = call(
         &client,
         "get_context",
@@ -305,7 +317,7 @@ fn consolidated_writes_append_one_event_and_rebuild_matches_mcp_and_http() {
     let connection = rusqlite::Connection::open(&database).unwrap();
     connection
         .execute(
-            "INSERT INTO events (id, project_id, entity_type, entity_id, event_type, event_version, payload, recorded_at) VALUES ('fffffffe-ffff-7000-8000-000000000000', ?1, 'task', ?2, 'task_created', 1, '{}', '2026-11-28T00:00:00Z')",
+            "INSERT INTO events (id, project_id, entity_type, entity_id, event_type, event_version, payload, recorded_at) VALUES ('fffffffe-ffff-7000-8000-000000000000', ?1, 'task', ?2, 'task_created', 2, '{}', '2026-11-28T00:00:00Z')",
             rusqlite::params![project_id, task["id"].as_str().unwrap()],
         )
         .unwrap();
@@ -349,6 +361,20 @@ fn downgrade_to_v17(database: &Path) {
                  SELECT project_id, decision_id, position FROM project_promoted_decisions;
              DROP TABLE project_promoted_decisions;
              ALTER TABLE project_promoted_decisions_v17 RENAME TO project_promoted_decisions;
+             CREATE TABLE task_dependencies_v17 (
+                 project_id TEXT NOT NULL REFERENCES projects(id),
+                 task_id TEXT NOT NULL,
+                 depends_on_task_id TEXT NOT NULL,
+                 kind TEXT NOT NULL CHECK (kind IN ('before_start', 'before_done')),
+                 FOREIGN KEY (project_id, task_id) REFERENCES tasks(project_id, id),
+                 FOREIGN KEY (project_id, depends_on_task_id) REFERENCES tasks(project_id, id),
+                 PRIMARY KEY (task_id, depends_on_task_id, kind),
+                 CHECK (task_id != depends_on_task_id)
+             );
+             INSERT INTO task_dependencies_v17 (project_id, task_id, depends_on_task_id, kind)
+                 SELECT project_id, task_id, depends_on_task_id, 'before_start' FROM task_dependencies;
+             DROP TABLE task_dependencies;
+             ALTER TABLE task_dependencies_v17 RENAME TO task_dependencies;
              DROP TABLE task_readiness;
              DROP TABLE events;
              PRAGMA user_version=17;",
@@ -445,6 +471,15 @@ fn v17_import_preserves_project_state_and_verifies_replay() {
         "get_context",
         json!({"project_id": project_id, "task_id": first["id"]}),
     );
+    let dependent_context = call(
+        &client,
+        "get_context",
+        json!({"project_id": project_id, "task_id": second["id"]}),
+    );
+    assert_eq!(
+        dependent_context["task"]["prerequisite_task_ids"],
+        json!([first["id"]])
+    );
     let history = call(
         &client,
         "list_task_comments",
@@ -464,7 +499,36 @@ fn v17_import_preserves_project_state_and_verifies_replay() {
 
     downgrade_to_v17(&source);
     let original_bytes = std::fs::read(&source).unwrap();
-    let destination = directory.path().join("v18.sqlite3");
+    // Legacy completion gates must not disappear or silently become start gates.
+    let gated_source = directory.path().join("v17-completion.sqlite3");
+    std::fs::copy(&source, &gated_source).unwrap();
+    for kind in ["before_done", "unknown"] {
+        let connection = rusqlite::Connection::open(&gated_source).unwrap();
+        connection
+            .execute_batch("PRAGMA ignore_check_constraints=ON; DELETE FROM task_dependencies;")
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO task_dependencies (project_id, task_id, depends_on_task_id, kind) VALUES (?1, ?2, ?3, ?4)",
+                rusqlite::params![project_id, second["id"].as_str().unwrap(), first["id"].as_str().unwrap(), kind],
+            )
+            .unwrap();
+        drop(connection);
+        let gated_bytes = std::fs::read(&gated_source).unwrap();
+        let rejected_destination = directory.path().join(format!("rejected-{kind}.sqlite3"));
+        let rejected = import_v17(&gated_source, &rejected_destination)
+            .output()
+            .unwrap();
+        assert!(!rejected.status.success());
+        let error = String::from_utf8_lossy(&rejected.stderr);
+        assert!(
+            error.contains("only start prerequisites are supported"),
+            "{error}"
+        );
+        assert!(!rejected_destination.exists());
+        assert_eq!(std::fs::read(&gated_source).unwrap(), gated_bytes);
+    }
+    let destination = directory.path().join("v19.sqlite3");
     let imported = import_v17(&source, &destination)
         .output()
         .expect("run import");
@@ -477,6 +541,14 @@ fn v17_import_preserves_project_state_and_verifies_replay() {
 
     let imported_client = Project::open(&destination).unwrap();
     assert_eq!(call(&imported_client, "list_projects", json!({})), projects);
+    assert_eq!(
+        call(
+            &imported_client,
+            "get_context",
+            json!({"project_id": project_id, "task_id": second["id"]})
+        ),
+        dependent_context
+    );
     assert_eq!(
         call(
             &imported_client,
@@ -541,7 +613,7 @@ fn v17_import_preserves_project_state_and_verifies_replay() {
 #[test]
 fn concurrent_imports_publish_only_one_verified_database() {
     let directory = tempfile::tempdir().unwrap();
-    let destination = directory.path().join("shared-v18.sqlite3");
+    let destination = directory.path().join("shared-v19.sqlite3");
     let imports = ["first", "second"].map(|name| {
         let source = directory.path().join(format!("{name}-v17.sqlite3"));
         let client = Project::open(&source).unwrap();

@@ -5,7 +5,7 @@ use crate::model::{
 };
 use serde::{Deserialize, Serialize};
 
-pub(crate) const EVENT_VERSION: i64 = 1;
+pub(crate) const EVENT_VERSION: i64 = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum EventType {
@@ -99,7 +99,6 @@ pub(crate) struct TaskSnapshot {
     pub topics: Vec<TopicAllocation>,
     pub context_source_ids: Vec<Id>,
     pub prerequisite_task_ids: Vec<Id>,
-    pub completion_task_ids: Vec<Id>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

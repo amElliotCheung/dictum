@@ -182,23 +182,17 @@ fn full_inline_context_is_deduplicated_and_outputs_are_not_automatic_inputs() {
 }
 
 #[test]
-fn dependency_kinds_gate_start_and_completion_independently() {
+fn prerequisites_gate_start_success_and_completion() {
     let (_directory, store) = database();
     let prerequisite = task(&store, "Approve design");
-    let verification = task(&store, "Verify the implementation");
     let mut brief = task_input("Implement feature");
     brief["prerequisite_task_ids"] = json!([prerequisite.id]);
-    brief["completion_task_ids"] = json!([verification.id]);
     let implementation = store.create_task(input(brief)).unwrap();
     let context = store.get_context(implementation.id).unwrap();
     assert!(!context.dependency_state.ready_to_start);
     assert_eq!(
         context.dependency_state.unmet_prerequisite_task_ids,
         vec![prerequisite.id]
-    );
-    assert_eq!(
-        context.dependency_state.unmet_completion_task_ids,
-        vec![verification.id]
     );
     assert!(
         store
@@ -228,15 +222,9 @@ fn dependency_kinds_gate_start_and_completion_independently() {
             .update_task(task_patch(&implementation, json!({"status": "done"})))
             .is_err()
     );
-    complete(&store, &verification);
     assert_eq!(
         store.get_context(implementation.id).unwrap().task.status,
         TaskStatus::InProgress
-    );
-    assert!(
-        store
-            .update_task(task_patch(&implementation, json!({"status": "done"})))
-            .is_err()
     );
     let implementation = complete(&store, &implementation);
     assert_eq!(implementation.status, TaskStatus::Done);
@@ -250,7 +238,7 @@ fn dependency_kinds_gate_start_and_completion_independently() {
 }
 
 #[test]
-fn mixed_dependency_cycles_and_invalid_links_roll_back_the_entire_write() {
+fn dependency_cycles_and_invalid_links_roll_back_the_entire_write() {
     let (_directory, store) = database();
     let first = task(&store, "First task");
     let mut brief = task_input("Second task");
@@ -263,7 +251,7 @@ fn mixed_dependency_cycles_and_invalid_links_roll_back_the_entire_write() {
                 json!({
                     "text_edits": [{"field": "title", "old_text": "First", "new_text": "Must not be saved"}],
                     "topics": ["Must not be created"],
-                    "completion_task_ids": [second.id]
+                    "prerequisite_task_ids": [second.id]
                 })
             ))
             .is_err()
@@ -287,11 +275,11 @@ fn mixed_dependency_cycles_and_invalid_links_roll_back_the_entire_write() {
     let unchanged = store.get_context(first.id).unwrap().task;
     assert_eq!(unchanged.title, first.title);
     assert_eq!(unchanged.revision, first.revision);
-    assert!(unchanged.completion_task_ids.is_empty());
+    assert!(unchanged.prerequisite_task_ids.is_empty());
     assert!(unchanged.context_source_ids.is_empty());
 
     let mut invalid = task_input("Missing dependency");
-    invalid["completion_task_ids"] = json!(["ffffffff-ffff-7fff-bfff-ffffffffffff"]);
+    invalid["prerequisite_task_ids"] = json!(["ffffffff-ffff-7fff-bfff-ffffffffffff"]);
     assert!(store.create_task(input(invalid)).is_err());
     assert_eq!(store.list_tasks(input(json!({}))).unwrap().len(), 2);
 
@@ -302,10 +290,10 @@ fn mixed_dependency_cycles_and_invalid_links_roll_back_the_entire_write() {
     let first = store
         .update_task(task_patch(
             &first,
-            json!({"completion_task_ids": [second.id]}),
+            json!({"prerequisite_task_ids": [second.id]}),
         ))
         .unwrap();
-    assert_eq!(first.completion_task_ids, vec![second.id]);
+    assert_eq!(first.prerequisite_task_ids, vec![second.id]);
 }
 
 #[test]

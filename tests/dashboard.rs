@@ -401,12 +401,12 @@ fn dashboard_serves_board_statuses_isolation_and_listener_lifecycle() {
         "one_time",
         json!({"prerequisite_task_ids": [gate["id"]], "priority": "high"}),
     );
-    let gated_done = create_task(
+    let gated_recurring = create_task(
         &client,
         &project_a,
-        "Done-gated task",
-        "one_time",
-        json!({"completion_task_ids": [gate["id"]], "priority": "low"}),
+        "Gated recurring task",
+        "recurring",
+        json!({"prerequisite_task_ids": [gate["id"]], "priority": "low"}),
     );
     let other_task = create_task(
         &client,
@@ -457,7 +457,7 @@ fn dashboard_serves_board_statuses_isolation_and_listener_lifecycle() {
             gate["id"],
             todo["id"],
             done["id"],
-            gated_done["id"]
+            gated_recurring["id"]
         ])
     );
     assert_eq!(
@@ -494,14 +494,31 @@ fn dashboard_serves_board_statuses_isolation_and_listener_lifecycle() {
         json!([gate["id"]])
     );
     assert_eq!(start_gated["dependency_state"]["ready_to_start"], false);
-    let done_gated = tasks
+    assert!(
+        start_gated["dependency_state"]
+            .get("unmet_completion_task_ids")
+            .is_none()
+    );
+    let recurring_gated = tasks
         .iter()
-        .find(|task| task["id"] == gated_done["id"])
+        .find(|task| task["id"] == gated_recurring["id"])
         .unwrap();
     assert_eq!(
-        done_gated["dependency_state"]["unmet_completion_task_ids"],
+        recurring_gated["dependency_state"]["unmet_prerequisite_task_ids"],
         json!([gate["id"]])
     );
+    assert!(
+        recurring_gated["dependency_state"]
+            .get("unmet_completion_task_ids")
+            .is_none()
+    );
+    let detail = dashboard
+        .get(&format!(
+            "/api/projects/{project_a}/tasks/{}",
+            gated_recurring["id"].as_str().unwrap()
+        ))
+        .json();
+    assert!(detail["task"].get("completion_task_ids").is_none());
     assert_eq!(todo["status"], "todo");
 
     let other_tasks = dashboard

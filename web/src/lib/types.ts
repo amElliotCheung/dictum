@@ -43,7 +43,6 @@ export type TaskStatus =
 export interface DependencyState {
   ready_to_start: boolean;
   unmet_prerequisite_task_ids: string[];
-  unmet_completion_task_ids: string[];
 }
 
 export interface TaskSummary {
@@ -78,7 +77,6 @@ export interface Task {
   progress: string | null;
   context_source_ids: string[];
   prerequisite_task_ids: string[];
-  completion_task_ids: string[];
   revision: number;
   created_at: string;
   updated_at: string;
