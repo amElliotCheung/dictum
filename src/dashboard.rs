@@ -450,7 +450,9 @@ impl ApiError {
         match self {
             Self::Store(error) => match &error {
                 StoreError::Validation(message) => Response::error(400, message),
-                StoreError::ProjectNotFound(_) | StoreError::NotFound { .. } => {
+                StoreError::ProjectNotFound(_)
+                | StoreError::NotFound { .. }
+                | StoreError::TaskRevisionNotFound { .. } => {
                     Response::error(404, &error.to_string())
                 }
                 StoreError::RevisionConflict { .. } => Response::error(409, &error.to_string()),

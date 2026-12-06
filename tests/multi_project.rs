@@ -1190,7 +1190,7 @@ fn uuidv7_generation_advances_past_persisted_future_ids_across_clients_and_resta
         assert!(id.starts_with("ffffffff-0000-7000-8000-"));
         assert!(id.as_str() > first_id);
     }
-    // Task, topic and event identities share the generator and append namespace.
+    // Tasks and topics share the same generator and append order.
     drop(client);
     let restarted = Project::open(&database).unwrap();
     let next = scoped(&restarted, &scope, "create_task", brief());

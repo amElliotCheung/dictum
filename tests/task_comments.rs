@@ -83,11 +83,28 @@ fn rejected(client: &Project, database: &Path, name: &str, input: Value) {
 }
 
 #[test]
-fn comments_target_existing_versions_and_preserve_the_complete_task_across_restart() {
+fn comments_target_existing_versions_and_complete_task_revisions_survive_restart() {
     let directory = tempfile::tempdir().unwrap();
     let database = directory.path().join("discussion.sqlite3");
     let client = Project::open(&database).unwrap();
-    let original = task(&client, "Discuss before executing", "one_time");
+    let parent = task(&client, "Endpoint compatibility", "one_time");
+    let prerequisite = task(&client, "Inspect the existing endpoint", "one_time");
+    let source = call(
+        &client,
+        "create_source",
+        json!({"name": "Endpoint contract", "description": "Existing API", "content": "# Endpoint\n`GET /api`"}),
+    );
+    let original = call(
+        &client,
+        "create_task",
+        json!({
+            "title": "Discuss before executing", "parent_task_id": parent["id"],
+            "topics": ["Endpoint compatibility"], "problem_or_goal": "Retain endpoint behavior.",
+            "design": "Inspect the contract.", "acceptance_criteria": ["The existing route still works."],
+            "alternatives_rejected": "Replace the endpoint.", "context_source_ids": [source["id"]],
+            "prerequisite_task_ids": [prerequisite["id"]]
+        }),
+    );
     let before = Utc::now();
     let note = comment(
         &client,
@@ -108,11 +125,32 @@ fn comments_target_existing_versions_and_preserve_the_complete_task_across_resta
     assert_eq!(context(&client, &original)["task"], original);
     let updated = call(
         &client,
-        "update_task",
-        json!({
-            "task_id": original["id"], "expected_revision": original["revision"], "design": "Preserve the endpoint and add a new field."
-        }),
+        "write_task",
+        json!({"command": {"update": {
+            "project_id": client.project_id, "task_id": original["id"], "expected_revision": original["revision"],
+            "changes": [
+                {"field": "title", "new_value": "Extend the endpoint"},
+                {"field": "design", "old_text": "Inspect the contract.", "new_text": "Preserve the endpoint and add a new field."},
+                {"field": "acceptance_criteria", "index": 0, "old_text": "still works", "new_text": "returns the added field"},
+                {"field": "alternatives_rejected", "new_value": null},
+                {"field": "priority", "old_value": "medium", "new_value": "high"},
+                {"field": "status", "new_value": "in_progress"},
+                {"field": "progress", "new_value": "Compatibility checks drafted."},
+                {"field": "parent_task_id", "new_value": null},
+                {"field": "topics", "new_value": ["API verification"]},
+                {"field": "context_source_ids", "new_value": []},
+                {"field": "prerequisite_task_ids", "new_value": []}
+            ]
+        }}}),
     );
+    assert_eq!(
+        updated["design"],
+        "Preserve the endpoint and add a new field."
+    );
+    assert_eq!(updated["topics"][0]["name"], "API verification");
+    assert!(updated["parent_task_id"].is_null());
+    assert_eq!(updated["context_source_ids"], json!([]));
+    assert_eq!(updated["prerequisite_task_ids"], json!([]));
     let reply = comment(
         &client,
         &original,
@@ -130,6 +168,27 @@ fn comments_target_existing_versions_and_preserve_the_complete_task_across_resta
     assert_eq!(context(&client, &original)["task"], updated);
     assert_eq!(reply["task_revision"], original["revision"]);
     assert_eq!(execution["task_revision"], updated["revision"]);
+    let latest = call(
+        &client,
+        "update_task",
+        json!({"task_id": original["id"], "expected_revision": updated["revision"], "changes": []}),
+    );
+    assert_eq!(latest["revision"], 3);
+    let mut expected_latest = updated.clone();
+    expected_latest["revision"] = json!(3);
+    expected_latest["updated_at"] = latest["updated_at"].clone();
+    assert_eq!(latest, expected_latest);
+    for expected_revision in [updated["revision"].clone(), latest["revision"].clone()] {
+        rejected(
+            &client,
+            &database,
+            "update_task",
+            json!({"task_id": original["id"], "expected_revision": expected_revision, "changes": [
+                {"field": "topics", "new_value": ["Rejected topic"]},
+                {"field": "priority", "old_value": "low", "new_value": "medium"}
+            ]}),
+        );
+    }
     let get = call(
         &client,
         "get_task_comment",
@@ -145,7 +204,40 @@ fn comments_target_existing_versions_and_preserve_the_complete_task_across_resta
     assert!(history["next_before_id"].is_null());
     drop(client);
     let restarted = Project::open(&database).unwrap();
-    assert_eq!(context(&restarted, &original)["task"], updated);
+    assert_eq!(context(&restarted, &original)["task"], latest);
+    for saved in [&original, &updated, &latest] {
+        assert_eq!(
+            call(
+                &restarted,
+                "get_task_revision",
+                json!({"task_id": original["id"], "revision": saved["revision"]})
+            ),
+            *saved
+        );
+    }
+    for revision in [0, 4] {
+        assert!(
+            restarted
+                .call::<Value>(
+                    "get_task_revision",
+                    json!({"task_id": original["id"], "revision": revision})
+                )
+                .is_err()
+        );
+    }
+    let foreign = call(
+        &restarted,
+        "create_project",
+        json!({"name": "Other project", "description": "Separate history"}),
+    );
+    assert!(
+        restarted
+            .call::<Value>(
+                "get_task_revision",
+                json!({"project_id": foreign["id"], "task_id": original["id"], "revision": original["revision"]})
+            )
+            .is_err()
+    );
     assert_eq!(
         call(
             &restarted,
@@ -157,7 +249,7 @@ fn comments_target_existing_versions_and_preserve_the_complete_task_across_resta
 }
 
 #[test]
-fn bounded_context_keeps_recent_discussion_and_independent_latest_execution_projections() {
+fn bounded_context_keeps_recent_discussion_and_independent_latest_executions() {
     let directory = tempfile::tempdir().unwrap();
     let client = Project::open(directory.path().join("bounded.sqlite3")).unwrap();
     let task = task(&client, "Bound context", "recurring");
@@ -588,7 +680,7 @@ fn schema_v5_is_rejected_without_changing_its_data_schema_or_file() {
     let error = String::from_utf8(output.stderr).unwrap();
     assert!(error.contains("version 5"), "unexpected error: {error}");
     assert!(
-        error.contains("expected schema version 19"),
+        error.contains("expected schema version 20"),
         "unexpected error: {error}"
     );
     assert_eq!(std::fs::read(&database).unwrap(), before);
@@ -610,7 +702,7 @@ fn schema_v5_is_rejected_without_changing_its_data_schema_or_file() {
 
 #[test]
 fn recent_unsupported_versions_are_rejected_without_changing_existing_records() {
-    for version in [8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18] {
+    for version in [8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19] {
         let directory = tempfile::tempdir().unwrap();
         let database = directory
             .path()
@@ -662,7 +754,7 @@ fn recent_unsupported_versions_are_rejected_without_changing_existing_records() 
                 "unexpected error: {error}"
             );
             assert!(
-                error.contains("expected schema version 19"),
+                error.contains("expected schema version 20"),
                 "unexpected error: {error}"
             );
             assert_eq!(std::fs::read(&database).unwrap(), before);

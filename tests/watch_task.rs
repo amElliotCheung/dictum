@@ -68,7 +68,7 @@ fn task(client: &Project, title: &str, parent: Option<&Value>) -> Value {
     let mut input = json!({
         "title": title,
         "problem_or_goal": "Watch one task without unrelated notices.",
-        "design": "Poll scoped projections and emit compact JSON notices.",
+        "design": "Poll scoped task state and emit compact JSON notices.",
         "acceptance_criteria": ["Notices stay scoped to the watched task."]
     });
     if let Some(parent) = parent {

@@ -1,7 +1,7 @@
 # Dictum
 
 Dictum is a local project-management MCP server for coding agents. It keeps tasks,
-reusable sources, accepted decisions, and versioned task comments in SQLite so work
+reusable sources, accepted decisions, and complete task revisions and comments in SQLite so work
 can resume without the original conversation. Project topics organize records for
 discovery. A bundled dashboard displays the same records and lets you post
 comments and execution reports.
@@ -118,7 +118,7 @@ after all prerequisites are done and at least one successful execution
 comment exists. Comments never change lifecycle; update the brief or status
 directly with `write_task` when work changes.
 Mutable project, task and source updates require the latest `expected_revision`. See
-[AGENTS.md](AGENTS.md) for all twelve tools and their contracts, and
+[AGENTS.md](AGENTS.md) for all thirteen tools and their contracts, and
 [WORKFLOW.md](WORKFLOW.md) for the embedded agent workflow. Its brevity principle
 applies to all guidance and record fields, including Source descriptions and
 action instructions: retain only what later humans or agents need to understand,
@@ -412,11 +412,15 @@ reparents the task. A task with children cannot itself become a subtask. In
 lists direct children. Hierarchy organizes work. Add explicit prerequisites
 when children must finish before a parent starts.
 
-## Versioned comments and execution reports
+## Task revisions, comments, and execution reports
 
 A task starts at `revision: 1`. Every accepted `write_task` update advances that version,
-including status, progress, priority, and relationship edits. Comment appends leave
-the task revision and update time unchanged.
+including empty updates and status, progress, priority, or relationship edits. SQLite
+saves the complete resulting task in the same transaction. Call `get_task_revision`
+with `project_id`, `task_id`, and `revision` to read one saved version. It includes the
+brief, status, progress, timestamps, topics, and relationship IDs as saved at that
+revision. Parent tasks and Sources have their own records. Comment appends leave the
+task revision and update time unchanged.
 
 Call `record_task_comment` with the task version you actually read:
 
@@ -471,10 +475,10 @@ revision changes, using `list_task_comments` rather than reloading full task
 context solely to poll comments. Comments never require `expected_revision`;
 their `task_revision` identifies what they discuss.
 
-Versions identify task records. Context presents the current brief and current
-parent and Source records. The internal log retains earlier task and Source values
-recorded since event storage began. Historical success satisfies the execution
-evidence gate, and agents and humans decide whether it applies to the final work.
+Context presents the current brief and current parent and Source records. Use
+`get_task_revision` with a comment's `task_revision` when you need the brief it
+references. Historical success satisfies the execution evidence gate, and agents
+and humans decide whether it applies to the final work.
 
 ## Open the dashboard
 
@@ -572,17 +576,21 @@ npm ci
 npm run build
 ```
 
-Only schema v19 is supported. Startup rejects other versions without modifying
-them. Preserve an older database and use a fresh path such as
-`.dictum/dictum-v19.sqlite3`. To carry a populated v17 database forward, run
-`dictum-mcp import-v17 --source OLD --destination NEW`. It reads a consistent
-snapshot of the source and publishes a new v19 database after verifying that
-replay reproduces the imported projections. Legacy completion dependencies and
-unknown dependency kinds are rejected, preserving the source and leaving the
-destination unpublished. No v18 importer is provided.
-`dictum-mcp rebuild --database PATH` replays the internal event log into empty projections atomically; a failed
-rebuild rolls back and leaves the database usable. The event log is internal:
-neither MCP nor the dashboard exposes events or replay.
+## Upgrade a v19 database
+
+The server uses schema v20 and rejects older databases at startup without
+modifying them. To carry a v19 database forward, stop clients using it and run:
+
+```sh
+dictum-mcp migrate-v19 --source OLD --destination NEW
+```
+
+The command preserves the source file and creates a new v20 database with current
+records and all available task revisions. Point `DICTUM_DATABASE` at the new file.
+Databases imported into v19 may lack snapshots for revisions that predate the
+import. Their existing comments and revision numbers are preserved, and a lookup
+for a missing revision returns an error. For a fresh workspace, use an unused path
+such as `.dictum/dictum-v20.sqlite3`.
 
 ## License
 

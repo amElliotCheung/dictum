@@ -1,26 +1,16 @@
 //! Transactional, project-scoped SQLite storage. The database holds reported work, not a scheduler.
 
-use crate::{
-    event::{
-        AppliedCriterionEdit, AppliedTextEdit, CommentSnapshot, DecisionSnapshot, EVENT_VERSION,
-        EventType, ProjectBaseline, ProjectPayload, ProjectSnapshot, SourcePayload, SourceSnapshot,
-        TaskPayload, TaskSnapshot, TopicAllocation,
-    },
-    id::new_id,
-    model::*,
-};
+use crate::{id::new_id, model::*};
 use chrono::{DateTime, SecondsFormat, Utc};
-use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params, types::ValueRef};
+use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use serde::{Serialize, de::DeserializeOwned};
-use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     time::Duration,
 };
 
-pub(crate) const SCHEMA_VERSION: i64 = 19;
-const IMPORT_SCHEMA_VERSION: i64 = 17;
+pub(crate) const SCHEMA_VERSION: i64 = 20;
 pub(crate) const APPLICATION_ID: i64 = 0x4449_4354; // DICT
 const SCHEMA: &str = include_str!("schema.sql");
 
@@ -38,6 +28,8 @@ pub enum StoreError {
     ProjectNotFound(Id),
     #[error("{entity} {id} was not found in this project")]
     NotFound { entity: &'static str, id: Id },
+    #[error("task {task_id} revision {revision} was not found")]
+    TaskRevisionNotFound { task_id: Id, revision: i64 },
     #[error(
         "{entity} {id} revision conflict: expected {expected}, found {actual}; reread before retrying"
     )]
@@ -135,29 +127,22 @@ impl Store {
         let mut connection = self.connect()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let now = timestamp(Utc::now());
-        let project = ProjectSnapshot {
+        let project = Project {
             id: new_id(&transaction)?,
             name: input.name,
             description: input.description,
             promoted_decision_ids: vec![],
+            topics: vec![],
             revision: 1,
             created_at: now.clone(),
             updated_at: now,
         };
-        let payload = ProjectPayload {
-            project,
-            text_edits: vec![],
-        };
-        apply_and_record(
-            &transaction,
-            payload.project.id,
-            EventType::ProjectCreated,
-            payload.project.id,
-            &payload,
+        transaction.execute(
+            "INSERT INTO projects (id, name, description, revision, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![project.id, project.name, project.description, project.revision, project.created_at, project.updated_at],
         )?;
-        let result = project_by_id(&transaction, payload.project.id)?;
         transaction.commit()?;
-        Ok(result)
+        Ok(project)
     }
 
     pub fn list_projects(&self, input: ListProjects) -> StoreResult<Vec<Project>> {
@@ -192,16 +177,13 @@ impl Store {
     fn update_project(&self, input: UpdateProject) -> StoreResult<Project> {
         let mut connection = self.connect()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let project = project_by_id(&transaction, input.project_id)?;
+        let mut project = project_by_id(&transaction, input.project_id)?;
         check_revision(
             "project",
             project.id,
             input.expected_revision,
             project.revision,
         )?;
-        let mut description = project.description.clone();
-        let mut promoted_decision_ids = project.promoted_decision_ids.clone();
-        let mut text_edits = Vec::new();
         let mut seen = BTreeMap::new();
         for change in &input.changes {
             match change {
@@ -217,13 +199,12 @@ impl Store {
                         typed_change(&mut seen, "description")?;
                     }
                     apply_required_text(
-                        &mut description,
+                        &mut project.description,
                         old_text.as_deref(),
                         new_text.as_deref(),
                         old_value.as_deref(),
                         new_value.as_deref(),
                         "description",
-                        &mut text_edits,
                     )?;
                 }
                 ProjectChange::PromotedDecisionIds {
@@ -233,40 +214,34 @@ impl Store {
                     typed_change(&mut seen, "promoted_decision_ids")?;
                     if old_value
                         .as_ref()
-                        .is_some_and(|old| old != &promoted_decision_ids)
+                        .is_some_and(|old| old != &project.promoted_decision_ids)
                     {
                         return invalid(
                             "promoted_decision_ids old_value does not match the current order",
                         );
                     }
-                    promoted_decision_ids =
+                    project.promoted_decision_ids =
                         resolve_promoted_decisions(&transaction, &project.id, new_value)?;
                 }
             }
         }
-        required(&description, "description")?;
-        let payload = ProjectPayload {
-            project: ProjectSnapshot {
-                id: project.id,
-                name: project.name,
-                description,
-                promoted_decision_ids,
-                revision: project.revision + 1,
-                created_at: project.created_at,
-                updated_at: timestamp(Utc::now()),
-            },
-            text_edits,
-        };
-        apply_and_record(
-            &transaction,
-            project.id,
-            EventType::ProjectUpdated,
-            project.id,
-            &payload,
+        required(&project.description, "description")?;
+        project.revision += 1;
+        project.updated_at = timestamp(Utc::now());
+        transaction.execute(
+            "UPDATE projects SET description=?1, revision=?2, updated_at=?3 WHERE id=?4",
+            params![
+                project.description,
+                project.revision,
+                project.updated_at,
+                project.id
+            ],
         )?;
-        let result = project_by_id(&transaction, project.id)?;
+        if seen.contains_key("promoted_decision_ids") {
+            replace_promoted_decisions(&transaction, &project.id, &project.promoted_decision_ids)?;
+        }
         transaction.commit()?;
-        Ok(result)
+        Ok(project)
     }
 
     pub fn write_task(&self, input: WriteTask) -> StoreResult<Task> {
@@ -309,40 +284,58 @@ impl Store {
             id,
             input.prerequisite_task_ids.iter(),
         )?;
-        let payload = TaskPayload {
-            task: TaskSnapshot {
-                id,
-                project_id: input.project_id,
-                parent_task_id: input.parent_task_id,
-                kind: input.kind,
-                priority: input.priority,
-                trigger_event: input.trigger_event,
-                title: input.title,
-                problem_or_goal: input.problem_or_goal,
-                design: input.design,
-                acceptance_criteria: input.acceptance_criteria,
-                alternatives_rejected: input.alternatives_rejected,
-                status,
-                progress: None,
-                revision: 1,
-                created_at: now.clone(),
-                updated_at: now,
-                topics: resolve_topics(&transaction, &input.project_id, &input.topics)?,
-                context_source_ids: sorted_ids(&input.context_source_ids),
-                prerequisite_task_ids: sorted_ids(&input.prerequisite_task_ids),
-            },
-            text_edits: vec![],
-            criterion_edits: vec![],
-        };
-        apply_and_record(
-            &transaction,
-            input.project_id,
-            EventType::TaskCreated,
+        let mut task = Task {
             id,
-            &payload,
-        )?;
+            project_id: input.project_id,
+            parent_task_id: input.parent_task_id,
+            kind: input.kind,
+            priority: input.priority,
+            trigger_event: input.trigger_event,
+            title: input.title,
+            problem_or_goal: input.problem_or_goal,
+            design: input.design,
+            acceptance_criteria: input.acceptance_criteria,
+            alternatives_rejected: input.alternatives_rejected,
+            status,
+            progress: None,
+            revision: 1,
+            created_at: now.clone(),
+            updated_at: now,
+            topics: vec![],
+            context_source_ids: sorted_ids(&input.context_source_ids),
+            prerequisite_task_ids: sorted_ids(&input.prerequisite_task_ids),
+        };
+        write_task_row(&transaction, &task)?;
+        task.topics = resolve_topics(&transaction, &input.project_id, &input.topics)?;
+        write_task_links(&transaction, &task)?;
         reject_cycle(&transaction, &input.project_id, id)?;
-        let task = task_by_id(&transaction, &input.project_id, id)?;
+        save_task_revision(&transaction, &task)?;
+        transaction.commit()?;
+        Ok(task)
+    }
+
+    /// Read the complete stored content of one task revision.
+    pub fn get_task_revision(
+        &self,
+        project_id: &Id,
+        task_id: Id,
+        revision: i64,
+    ) -> StoreResult<Task> {
+        if revision < 1 {
+            return invalid("revision must be at least 1");
+        }
+        let mut connection = self.connect()?;
+        let transaction = connection.transaction()?;
+        ensure_project(&transaction, project_id)?;
+        ensure_exists(&transaction, project_id, "task", task_id)?;
+        let task = transaction
+            .query_row(
+                "SELECT snapshot FROM task_revisions WHERE project_id=?1 AND task_id=?2 AND revision=?3",
+                params![project_id, task_id, revision],
+                |row| json_column(row, "snapshot"),
+            )
+            .optional()?
+            .ok_or(StoreError::TaskRevisionNotFound { task_id, revision })?;
         transaction.commit()?;
         Ok(task)
     }
@@ -499,12 +492,9 @@ impl Store {
         let mut connection = self.connect()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         ensure_project(&transaction, &input.project_id)?;
-        let task = task_by_id(&transaction, &input.project_id, input.task_id)?;
-        check_revision("task", task.id, input.expected_revision, task.revision)?;
-        let previous_status = task.status;
-        let mut draft = task_snapshot(&task);
-        let mut text_edits = Vec::new();
-        let mut criterion_edits = Vec::new();
+        let mut draft = task_by_id(&transaction, &input.project_id, input.task_id)?;
+        check_revision("task", draft.id, input.expected_revision, draft.revision)?;
+        let previous_status = draft.status;
         let mut seen = BTreeMap::new();
         let mut criteria_replaced = false;
         let mut criterion_edited = false;
@@ -528,7 +518,6 @@ impl Store {
                         old_value.as_deref(),
                         new_value.as_deref(),
                         "title",
-                        &mut text_edits,
                     )?;
                 }
                 TaskChange::ProblemOrGoal {
@@ -549,7 +538,6 @@ impl Store {
                         old_value.as_deref(),
                         new_value.as_deref(),
                         "problem_or_goal",
-                        &mut text_edits,
                     )?;
                 }
                 TaskChange::Design {
@@ -570,7 +558,6 @@ impl Store {
                         old_value.as_deref(),
                         new_value.as_deref(),
                         "design",
-                        &mut text_edits,
                     )?;
                 }
                 TaskChange::AlternativesRejected {
@@ -591,7 +578,6 @@ impl Store {
                         old_value.as_ref().map(|value| value.as_deref()),
                         new_value.as_ref().map(|value| value.as_deref()),
                         "alternatives_rejected",
-                        &mut text_edits,
                     )?;
                 }
                 TaskChange::Progress {
@@ -612,7 +598,6 @@ impl Store {
                         old_value.as_ref().map(|value| value.as_deref()),
                         new_value.as_ref().map(|value| value.as_deref()),
                         "progress",
-                        &mut text_edits,
                     )?;
                 }
                 TaskChange::TriggerEvent {
@@ -636,7 +621,6 @@ impl Store {
                         old_value.as_ref().map(|value| value.as_deref()),
                         new_value.as_ref().map(|value| value.as_deref()),
                         "trigger_event",
-                        &mut text_edits,
                     )?;
                 }
                 TaskChange::AcceptanceCriteria {
@@ -664,20 +648,13 @@ impl Store {
                                 ))
                             },
                         )?;
-                        let edit = apply_snippet(
+                        apply_snippet(
                             criterion,
                             required_text(old_text.as_deref(), "acceptance_criteria old_text")?,
                             required_text(new_text.as_deref(), "acceptance_criteria new_text")?,
                             &format!("acceptance_criteria[{index}]"),
                         )?;
                         criterion_edited = true;
-                        criterion_edits.push(AppliedCriterionEdit {
-                            index: *index,
-                            start: edit.start,
-                            end: edit.end,
-                            old_text: edit.old_text,
-                            new_text: edit.new_text,
-                        });
                     } else {
                         if criterion_edited {
                             return invalid(
@@ -795,7 +772,7 @@ impl Store {
                     validate_dependency_ids(
                         &transaction,
                         &input.project_id,
-                        task.id,
+                        draft.id,
                         new_value.iter(),
                     )?;
                     draft.prerequisite_task_ids = sorted_ids(new_value);
@@ -805,8 +782,8 @@ impl Store {
         validate_parent(
             &transaction,
             &input.project_id,
-            Some(task.id),
-            task.kind,
+            Some(draft.id),
+            draft.kind,
             draft.parent_task_id,
         )?;
         validate_brief(
@@ -816,24 +793,13 @@ impl Store {
             &draft.acceptance_criteria,
         )?;
         validate_task_lifecycle(draft.kind, draft.status, draft.trigger_event.as_deref())?;
-        draft.revision = task.revision + 1;
+        draft.revision += 1;
         draft.updated_at = timestamp(Utc::now());
-        let payload = TaskPayload {
-            task: draft,
-            text_edits,
-            criterion_edits,
-        };
-        apply_and_record(
-            &transaction,
-            input.project_id,
-            EventType::TaskUpdated,
-            task.id,
-            &payload,
-        )?;
-        reject_cycle(&transaction, &input.project_id, task.id)?;
-        let projected = task_by_id(&transaction, &input.project_id, task.id)?;
-        let state = dependency_state(&transaction, &projected)?;
-        if projected.status == TaskStatus::InProgress
+        write_task_row(&transaction, &draft)?;
+        write_task_links(&transaction, &draft)?;
+        reject_cycle(&transaction, &input.project_id, draft.id)?;
+        let state = dependency_state(&transaction, &draft)?;
+        if draft.status == TaskStatus::InProgress
             && previous_status != TaskStatus::InProgress
             && !state.unmet_prerequisite_task_ids.is_empty()
         {
@@ -842,10 +808,10 @@ impl Store {
                 state.unmet_prerequisite_task_ids
             ));
         }
-        if projected.status == TaskStatus::Done {
+        if draft.status == TaskStatus::Done {
             let has_success: bool = transaction.query_row(
                 "SELECT EXISTS(SELECT 1 FROM task_comments WHERE project_id=?1 AND task_id=?2 AND outcome IN ('success', 'no_change'))",
-                params![input.project_id, projected.id],
+                params![input.project_id, draft.id],
                 |row| row.get(0),
             )?;
             if !has_success {
@@ -860,8 +826,9 @@ impl Store {
                 ));
             }
         }
+        save_task_revision(&transaction, &draft)?;
         transaction.commit()?;
-        Ok(projected)
+        Ok(draft)
     }
 
     pub fn record_task_comment(&self, input: RecordTaskComment) -> StoreResult<TaskComment> {
@@ -898,32 +865,40 @@ impl Store {
                 }
             }
         }
-        let outcome = input.execution_result.as_ref().map(|result| result.outcome);
-        let output_source_ids = input
-            .execution_result
-            .as_ref()
-            .map(|result| sorted_ids(&result.output_source_ids))
-            .unwrap_or_default();
-        let id = new_id(&transaction)?;
-        let payload = CommentSnapshot {
-            id,
+        let comment = TaskComment {
+            id: new_id(&transaction)?,
             project_id: input.project_id,
             task_id: task.id,
             task_revision: input.task_revision,
             body: input.body,
             reply_to_comment_id: input.reply_to_comment_id,
-            outcome,
             recorded_at: timestamp(Utc::now()),
-            output_source_ids,
+            execution_result: input.execution_result.map(|result| ExecutionResult {
+                outcome: result.outcome,
+                output_source_ids: sorted_ids(&result.output_source_ids),
+            }),
         };
-        apply_and_record(
-            &transaction,
-            input.project_id,
-            EventType::CommentRecorded,
-            id,
-            &payload,
+        transaction.execute(
+            "INSERT INTO task_comments (id, project_id, task_id, task_revision, body, reply_to_comment_id, outcome, recorded_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                comment.id,
+                comment.project_id,
+                comment.task_id,
+                comment.task_revision,
+                comment.body,
+                comment.reply_to_comment_id,
+                comment.execution_result.as_ref().map(|result| outcome_name(result.outcome)),
+                comment.recorded_at,
+            ],
         )?;
-        let comment = task_comment_by_id(&transaction, &input.project_id, task.id, id)?;
+        if let Some(result) = &comment.execution_result {
+            for &source_id in &result.output_source_ids {
+                transaction.execute(
+                    "INSERT INTO task_comment_sources (project_id, comment_id, source_id) VALUES (?1, ?2, ?3)",
+                    params![comment.project_id, comment.id, source_id],
+                )?;
+            }
+        }
         transaction.commit()?;
         Ok(comment)
     }
@@ -1009,34 +984,31 @@ impl Store {
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         ensure_project(&transaction, &input.project_id)?;
         let now = timestamp(Utc::now());
-        let id = new_id(&transaction)?;
-        let payload = SourcePayload {
-            source: SourceSnapshot {
-                id,
-                project_id: input.project_id,
-                name: input.name,
-                description: input.description,
-                content: input.content,
-                locator: input.locator,
-                context_policy: input.context_policy,
-                action: input.action,
-                revision: 1,
-                created_at: now.clone(),
-                updated_at: now,
-                topics: resolve_topics(&transaction, &input.project_id, &input.topics)?,
-            },
-            text_edits: vec![],
+        let mut source = Source {
+            id: new_id(&transaction)?,
+            project_id: input.project_id,
+            name: input.name,
+            description: input.description,
+            content: input.content,
+            locator: input.locator,
+            context_policy: input.context_policy,
+            action: input.action,
+            revision: 1,
+            created_at: now.clone(),
+            updated_at: now,
+            topics: vec![],
         };
-        apply_and_record(
+        write_source_row(&transaction, &source)?;
+        source.topics = resolve_topics(&transaction, &input.project_id, &input.topics)?;
+        replace_topic_memberships(
             &transaction,
-            input.project_id,
-            EventType::SourceCreated,
-            id,
-            &payload,
+            &input.project_id,
+            "source",
+            source.id,
+            &source.topics,
         )?;
-        let result = source_by_id(&transaction, &input.project_id, id)?;
         transaction.commit()?;
-        Ok(result)
+        Ok(source)
     }
 
     pub fn list_sources(&self, input: ListSources) -> StoreResult<SourceList> {
@@ -1127,15 +1099,8 @@ impl Store {
         let mut connection = self.connect()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         ensure_project(&transaction, &input.project_id)?;
-        let source = source_by_id(&transaction, &input.project_id, input.source_id)?;
-        check_revision(
-            "source",
-            source.id,
-            input.expected_revision,
-            source.revision,
-        )?;
-        let mut draft = source_snapshot(&source);
-        let mut text_edits = Vec::new();
+        let mut draft = source_by_id(&transaction, &input.project_id, input.source_id)?;
+        check_revision("source", draft.id, input.expected_revision, draft.revision)?;
         let mut seen = BTreeMap::new();
         for change in &input.changes {
             match change {
@@ -1157,7 +1122,6 @@ impl Store {
                         old_value.as_deref(),
                         new_value.as_deref(),
                         "name",
-                        &mut text_edits,
                     )?;
                 }
                 SourceChange::Description {
@@ -1178,7 +1142,6 @@ impl Store {
                         old_value.as_deref(),
                         new_value.as_deref(),
                         "description",
-                        &mut text_edits,
                     )?;
                 }
                 SourceChange::Content {
@@ -1199,7 +1162,6 @@ impl Store {
                         old_value.as_ref().map(|value| value.as_deref()),
                         new_value.as_ref().map(|value| value.as_deref()),
                         "content",
-                        &mut text_edits,
                     )?;
                 }
                 SourceChange::Locator {
@@ -1220,7 +1182,6 @@ impl Store {
                         old_value.as_ref().map(|value| value.as_deref()),
                         new_value.as_ref().map(|value| value.as_deref()),
                         "locator",
-                        &mut text_edits,
                     )?;
                 }
                 SourceChange::ContextPolicy {
@@ -1263,7 +1224,6 @@ impl Store {
                         old_value.as_deref(),
                         new_value.as_deref(),
                         "action_instruction",
-                        &mut text_edits,
                     )?;
                 }
                 SourceChange::Action {
@@ -1308,22 +1268,20 @@ impl Store {
             &draft.locator,
             &draft.action,
         )?;
-        draft.revision = source.revision + 1;
+        draft.revision += 1;
         draft.updated_at = timestamp(Utc::now());
-        let payload = SourcePayload {
-            source: draft,
-            text_edits,
-        };
-        apply_and_record(
-            &transaction,
-            input.project_id,
-            EventType::SourceUpdated,
-            source.id,
-            &payload,
-        )?;
-        let result = source_by_id(&transaction, &input.project_id, source.id)?;
+        write_source_row(&transaction, &draft)?;
+        if seen.contains_key("topics") {
+            replace_topic_memberships(
+                &transaction,
+                &input.project_id,
+                "source",
+                draft.id,
+                &draft.topics,
+            )?;
+        }
         transaction.commit()?;
-        Ok(result)
+        Ok(draft)
     }
 
     pub fn record_decision(&self, input: RecordDecision) -> StoreResult<Decision> {
@@ -1342,7 +1300,7 @@ impl Store {
             }
         }
         let id = new_id(&transaction)?;
-        let payload = DecisionSnapshot {
+        let mut decision = Decision {
             id,
             project_id: input.project_id,
             statement: input.statement,
@@ -1350,19 +1308,32 @@ impl Store {
             alternatives_rejected: input.alternatives_rejected,
             supersedes_id: input.supersedes_id,
             created_at: timestamp(Utc::now()),
-            topics: resolve_topics(&transaction, &input.project_id, &input.topics)?,
+            topics: vec![],
+            is_current: true,
+            current_decision_id: id,
         };
-        apply_and_record(
-            &transaction,
-            input.project_id,
-            EventType::DecisionRecorded,
-            id,
-            &payload,
+        transaction.execute(
+            "INSERT INTO decisions (id, project_id, statement, rationale, alternatives_rejected, supersedes_id, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                decision.id,
+                decision.project_id,
+                decision.statement,
+                decision.rationale,
+                decision.alternatives_rejected,
+                decision.supersedes_id,
+                decision.created_at,
+            ],
         )?;
-        let mut result = transaction.query_row("SELECT id, project_id, statement, rationale, alternatives_rejected, supersedes_id, created_at, 1 AS is_current, id AS current_decision_id FROM decisions WHERE id=?1 AND project_id=?2", params![id, input.project_id], map_decision)?;
-        result.topics = record_topics(&transaction, &input.project_id, "decision", id)?;
+        decision.topics = resolve_topics(&transaction, &input.project_id, &input.topics)?;
+        replace_topic_memberships(
+            &transaction,
+            &input.project_id,
+            "decision",
+            id,
+            &decision.topics,
+        )?;
         transaction.commit()?;
-        Ok(result)
+        Ok(decision)
     }
 
     pub fn list_decisions(&self, input: ListDecisions) -> StoreResult<DecisionList> {
@@ -1411,334 +1382,13 @@ impl Store {
             next_before_id,
         })
     }
-
-    /// Rebuild projections from the internal event log inside one transaction.
-    /// A failure rolls back and leaves the active database usable.
-    pub fn rebuild(&self) -> StoreResult<()> {
-        let mut connection = self.connect()?;
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let events = read_events(&transaction)?;
-        transaction.execute("DELETE FROM events", [])?;
-        transaction.execute_batch(
-            "DELETE FROM task_comment_sources;
-             DELETE FROM task_comments;
-             DELETE FROM task_dependencies;
-             DELETE FROM task_context_sources;
-             DELETE FROM task_topics;
-             DELETE FROM source_topics;
-             DELETE FROM decision_topics;
-             DELETE FROM project_promoted_decisions;
-             DELETE FROM task_readiness;
-             DELETE FROM tasks;
-             DELETE FROM sources;
-             DELETE FROM decisions;
-             DELETE FROM topics;
-             DELETE FROM projects;",
-        )?;
-        for event in &events {
-            project_event(&transaction, event.event_type, &event.payload)?;
-            insert_event(
-                &transaction,
-                event.id,
-                event.project_id,
-                event.event_type,
-                event.entity_id,
-                &event.payload,
-                &event.recorded_at,
-            )?;
-        }
-        transaction.commit()?;
-        Ok(())
-    }
-
-    /// Rebuild into a fresh file and compare every projection with this database.
-    pub fn verify_rebuild(&self) -> StoreResult<()> {
-        let file_name = self
-            .path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("dictum");
-        let temp = self.path.with_file_name(format!(
-            "{file_name}.rebuild-{}.sqlite3",
-            uuid::Uuid::now_v7()
-        ));
-        let events = {
-            let connection = self.connect()?;
-            read_events(&connection)?
-        };
-        {
-            let rebuilt = Store::open(&temp)?;
-            let mut connection = rebuilt.connect()?;
-            let transaction =
-                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            for event in &events {
-                project_event(&transaction, event.event_type, &event.payload)?;
-                insert_event(
-                    &transaction,
-                    event.id,
-                    event.project_id,
-                    event.event_type,
-                    event.entity_id,
-                    &event.payload,
-                    &event.recorded_at,
-                )?;
-            }
-            transaction.commit()?;
-            if rebuilt.state()? != self.state()? {
-                drop(connection);
-                let _ = std::fs::remove_file(&temp);
-                return invalid("rebuilt projections do not match the active database");
-            }
-        }
-        std::fs::remove_file(&temp)?;
-        Ok(())
-    }
-
-    /// Canonical, ordered projection state for rebuild and import comparisons.
-    pub fn state(&self) -> StoreResult<Value> {
-        let connection = self.connect()?;
-        dump_state(&connection)
-    }
-
-    /// Import a v17 database without completion dependencies into a new v19 file as baseline
-    /// events, then verify that replay reproduces every projection. The source is
-    /// opened read-only and never modified; an existing destination is rejected.
-    pub fn import_v17(source: &Path, destination: &Path) -> StoreResult<()> {
-        if destination.as_os_str().is_empty() || destination == Path::new(":memory:") {
-            return invalid("destination path must identify an on-disk file");
-        }
-        let baselines = {
-            let mut connection =
-                Connection::open_with_flags(source, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-            connection.busy_timeout(Duration::from_secs(5))?;
-            let transaction = connection.transaction()?;
-            let version = transaction.pragma_query_value(None, "user_version", |row| row.get(0))?;
-            let application_id =
-                transaction.pragma_query_value(None, "application_id", |row| row.get(0))?;
-            if version != IMPORT_SCHEMA_VERSION || application_id != APPLICATION_ID {
-                return Err(StoreError::UnsupportedSchema {
-                    version,
-                    application_id,
-                    expected: IMPORT_SCHEMA_VERSION,
-                });
-            }
-            let baselines = read_v17(&transaction)?;
-            transaction.commit()?;
-            baselines
-        };
-
-        // Verify in a private directory on the destination filesystem, then publish once.
-        let parent = destination
-            .parent()
-            .filter(|path| !path.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        std::fs::create_dir_all(parent)?;
-        let work_dir = tempfile::Builder::new()
-            .prefix(".dictum-import-")
-            .tempdir_in(parent)?;
-        let database = tempfile::NamedTempFile::new_in(work_dir.path())?;
-        let store = Store::open(database.path())?;
-        {
-            let mut connection = store.connect()?;
-            let transaction =
-                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            for baseline in &baselines {
-                apply_and_record(
-                    &transaction,
-                    baseline.project.id,
-                    EventType::Baseline,
-                    baseline.project.id,
-                    baseline,
-                )?;
-            }
-            transaction.commit()?;
-        }
-        store.verify_rebuild()?;
-        // A file published under a new name must contain all committed pages itself.
-        let mode: String =
-            store
-                .connect()?
-                .pragma_update_and_check(None, "journal_mode", "DELETE", |row| row.get(0))?;
-        if !mode.eq_ignore_ascii_case("delete") {
-            return invalid("could not finalize the imported database before publishing it");
-        }
-        database.persist_noclobber(destination).map_err(|error| {
-            if error.error.kind() == std::io::ErrorKind::AlreadyExists {
-                StoreError::Validation(format!(
-                    "destination {} already exists; preserve it and choose a new path",
-                    destination.display()
-                ))
-            } else {
-                StoreError::Io(error.error)
-            }
-        })?;
-        Ok(())
-    }
 }
 
-struct EventRecord {
-    id: Id,
-    project_id: Id,
-    event_type: EventType,
-    entity_id: Id,
-    payload: String,
-    recorded_at: String,
-}
-
-fn read_events(connection: &Connection) -> StoreResult<Vec<EventRecord>> {
-    let raw = {
-        let mut statement = connection.prepare(
-            "SELECT id, project_id, event_type, event_version, entity_id, payload, recorded_at FROM events ORDER BY id",
-        )?;
-        statement
-            .query_map([], |row| {
-                Ok((
-                    row.get::<_, Id>(0)?,
-                    row.get::<_, Id>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, i64>(3)?,
-                    row.get::<_, Id>(4)?,
-                    row.get::<_, String>(5)?,
-                    row.get::<_, String>(6)?,
-                ))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?
-    };
-    raw.into_iter()
-        .map(
-            |(id, project_id, event_type, version, entity_id, payload, recorded_at)| {
-                if version != EVENT_VERSION {
-                    return invalid(format!(
-                        "event {id} uses unsupported version {version}; expected {EVENT_VERSION}"
-                    ));
-                }
-                let event_type = EventType::parse(&event_type)
-                    .ok_or_else(|| StoreError::Validation(format!("unknown event {id} type")))?;
-                Ok(EventRecord {
-                    id,
-                    project_id,
-                    event_type,
-                    entity_id,
-                    payload,
-                    recorded_at,
-                })
-            },
-        )
-        .collect()
-}
-
-fn apply_and_record(
-    connection: &Connection,
-    project_id: Id,
-    event_type: EventType,
-    entity_id: Id,
-    payload: &impl Serialize,
-) -> StoreResult<()> {
-    let encoded = encode(payload)?;
-    project_event(connection, event_type, &encoded)?;
-    record_event(connection, project_id, event_type, entity_id, &encoded)
-}
-
-fn record_event(
-    connection: &Connection,
-    project_id: Id,
-    event_type: EventType,
-    entity_id: Id,
-    payload: &str,
-) -> StoreResult<()> {
-    let id = new_id(connection)?;
-    insert_event(
-        connection,
-        id,
-        project_id,
-        event_type,
-        entity_id,
-        payload,
-        &timestamp(Utc::now()),
-    )
-}
-
-fn insert_event(
-    connection: &Connection,
-    id: Id,
-    project_id: Id,
-    event_type: EventType,
-    entity_id: Id,
-    payload: &str,
-    recorded_at: &str,
-) -> StoreResult<()> {
+fn write_task_row(connection: &Connection, task: &Task) -> StoreResult<()> {
     connection.execute(
-        "INSERT INTO events (id, project_id, entity_type, entity_id, event_type, event_version, payload, recorded_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-        params![
-            id,
-            project_id,
-            event_type.entity_type(),
-            entity_id,
-            event_type.as_str(),
-            EVENT_VERSION,
-            payload,
-            recorded_at
-        ],
-    )?;
-    Ok(())
-}
-
-/// The single projector used by accepted writes and by replay.
-fn project_event(connection: &Connection, event_type: EventType, payload: &str) -> StoreResult<()> {
-    match event_type {
-        EventType::ProjectCreated | EventType::ProjectUpdated => {
-            let payload: ProjectPayload = serde_json::from_str(payload)?;
-            upsert_project(connection, &payload.project)?;
-            replace_promoted_projection(
-                connection,
-                &payload.project.id,
-                &payload.project.promoted_decision_ids,
-            )?;
-        }
-        EventType::TaskCreated | EventType::TaskUpdated => {
-            let payload: TaskPayload = serde_json::from_str(payload)?;
-            upsert_task(connection, &payload.task)?;
-            let affected = readiness_scope(connection, &payload.task.project_id, payload.task.id)?;
-            refresh_readiness(connection, &payload.task.project_id, &affected)?;
-        }
-        EventType::SourceCreated | EventType::SourceUpdated => {
-            let payload: SourcePayload = serde_json::from_str(payload)?;
-            upsert_source(connection, &payload.source)?;
-        }
-        EventType::DecisionRecorded => {
-            let decision: DecisionSnapshot = serde_json::from_str(payload)?;
-            insert_decision(connection, &decision)?;
-        }
-        EventType::CommentRecorded => {
-            let comment: CommentSnapshot = serde_json::from_str(payload)?;
-            insert_comment(connection, &comment)?;
-        }
-        EventType::Baseline => {
-            let baseline: ProjectBaseline = serde_json::from_str(payload)?;
-            apply_baseline(connection, &baseline)?;
-        }
-    }
-    Ok(())
-}
-
-fn upsert_project(connection: &Connection, project: &ProjectSnapshot) -> StoreResult<()> {
-    connection.execute(
-        "INSERT INTO projects (id, name, description, revision, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT(id) DO UPDATE SET description=excluded.description, revision=excluded.revision, updated_at=excluded.updated_at",
-        params![
-            project.id,
-            project.name,
-            project.description,
-            project.revision,
-            project.created_at,
-            project.updated_at
-        ],
-    )?;
-    Ok(())
-}
-
-fn upsert_task(connection: &Connection, task: &TaskSnapshot) -> StoreResult<()> {
-    connection.execute(
-        "INSERT INTO tasks (id, project_id, parent_task_id, kind, priority, trigger_event, title, problem_or_goal, design, acceptance_criteria, alternatives_rejected, status, progress, revision, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16) ON CONFLICT(id) DO UPDATE SET parent_task_id=excluded.parent_task_id, kind=excluded.kind, priority=excluded.priority, trigger_event=excluded.trigger_event, title=excluded.title, problem_or_goal=excluded.problem_or_goal, design=excluded.design, acceptance_criteria=excluded.acceptance_criteria, alternatives_rejected=excluded.alternatives_rejected, status=excluded.status, progress=excluded.progress, revision=excluded.revision, updated_at=excluded.updated_at",
+        "INSERT INTO tasks (id, project_id, parent_task_id, kind, priority, trigger_event, title, problem_or_goal, design, acceptance_criteria, alternatives_rejected, status, progress, revision, created_at, updated_at)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+        ON CONFLICT(id) DO UPDATE SET parent_task_id=excluded.parent_task_id, priority=excluded.priority, trigger_event=excluded.trigger_event, title=excluded.title, problem_or_goal=excluded.problem_or_goal, design=excluded.design, acceptance_criteria=excluded.acceptance_criteria, alternatives_rejected=excluded.alternatives_rejected, status=excluded.status, progress=excluded.progress, revision=excluded.revision, updated_at=excluded.updated_at",
         params![
             task.id,
             task.project_id,
@@ -1758,7 +1408,10 @@ fn upsert_task(connection: &Connection, task: &TaskSnapshot) -> StoreResult<()> 
             task.updated_at
         ],
     )?;
-    upsert_topic_allocations(connection, &task.project_id, &task.topics)?;
+    Ok(())
+}
+
+fn write_task_links(connection: &Connection, task: &Task) -> StoreResult<()> {
     replace_topic_memberships(connection, &task.project_id, "task", task.id, &task.topics)?;
     write_context_links(
         connection,
@@ -1775,9 +1428,19 @@ fn upsert_task(connection: &Connection, task: &TaskSnapshot) -> StoreResult<()> 
     Ok(())
 }
 
-fn upsert_source(connection: &Connection, source: &SourceSnapshot) -> StoreResult<()> {
+fn save_task_revision(connection: &Connection, task: &Task) -> StoreResult<()> {
     connection.execute(
-        "INSERT INTO sources (id, project_id, name, description, content, locator, context_policy, action, revision, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11) ON CONFLICT(id) DO UPDATE SET name=excluded.name, description=excluded.description, content=excluded.content, locator=excluded.locator, context_policy=excluded.context_policy, action=excluded.action, revision=excluded.revision, updated_at=excluded.updated_at",
+        "INSERT INTO task_revisions (project_id, task_id, revision, snapshot) VALUES (?1, ?2, ?3, ?4)",
+        params![task.project_id, task.id, task.revision, encode(task)?],
+    )?;
+    Ok(())
+}
+
+fn write_source_row(connection: &Connection, source: &Source) -> StoreResult<()> {
+    connection.execute(
+        "INSERT INTO sources (id, project_id, name, description, content, locator, context_policy, action, revision, created_at, updated_at)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+        ON CONFLICT(id) DO UPDATE SET name=excluded.name, description=excluded.description, content=excluded.content, locator=excluded.locator, context_policy=excluded.context_policy, action=excluded.action, revision=excluded.revision, updated_at=excluded.updated_at",
         params![
             source.id,
             source.project_id,
@@ -1792,348 +1455,7 @@ fn upsert_source(connection: &Connection, source: &SourceSnapshot) -> StoreResul
             source.updated_at
         ],
     )?;
-    upsert_topic_allocations(connection, &source.project_id, &source.topics)?;
-    replace_topic_memberships(
-        connection,
-        &source.project_id,
-        "source",
-        source.id,
-        &source.topics,
-    )?;
     Ok(())
-}
-
-fn insert_decision(connection: &Connection, decision: &DecisionSnapshot) -> StoreResult<()> {
-    connection.execute(
-        "INSERT INTO decisions (id, project_id, statement, rationale, alternatives_rejected, supersedes_id, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-        params![
-            decision.id,
-            decision.project_id,
-            decision.statement,
-            decision.rationale,
-            decision.alternatives_rejected,
-            decision.supersedes_id,
-            decision.created_at
-        ],
-    )?;
-    upsert_topic_allocations(connection, &decision.project_id, &decision.topics)?;
-    replace_topic_memberships(
-        connection,
-        &decision.project_id,
-        "decision",
-        decision.id,
-        &decision.topics,
-    )?;
-    if let Some(superseded) = decision.supersedes_id {
-        connection.execute(
-            "UPDATE project_promoted_decisions SET current_decision_id=?1 WHERE project_id=?2 AND current_decision_id=?3",
-            params![decision.id, decision.project_id, superseded],
-        )?;
-    }
-    Ok(())
-}
-
-fn insert_comment(connection: &Connection, comment: &CommentSnapshot) -> StoreResult<()> {
-    connection.execute(
-        "INSERT INTO task_comments (id, project_id, task_id, task_revision, body, reply_to_comment_id, outcome, recorded_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-        params![
-            comment.id,
-            comment.project_id,
-            comment.task_id,
-            comment.task_revision,
-            comment.body,
-            comment.reply_to_comment_id,
-            comment.outcome.map(outcome_name),
-            comment.recorded_at
-        ],
-    )?;
-    for &source_id in &comment.output_source_ids {
-        connection.execute(
-            "INSERT INTO task_comment_sources (project_id, comment_id, source_id) VALUES (?1, ?2, ?3)",
-            params![comment.project_id, comment.id, source_id],
-        )?;
-    }
-    Ok(())
-}
-
-fn apply_baseline(connection: &Connection, baseline: &ProjectBaseline) -> StoreResult<()> {
-    // A reparented child may have a lower ID than its current parent. Defer foreign
-    // keys until commit so import order follows event order rather than hierarchy.
-    connection.pragma_update(None, "defer_foreign_keys", true)?;
-    upsert_project(connection, &baseline.project)?;
-    upsert_topic_allocations(connection, &baseline.project.id, &baseline.topics)?;
-    for source in &baseline.sources {
-        upsert_source(connection, source)?;
-    }
-    for task in &baseline.tasks {
-        upsert_task(connection, task)?;
-    }
-    for decision in &baseline.decisions {
-        insert_decision(connection, decision)?;
-    }
-    for comment in &baseline.comments {
-        insert_comment(connection, comment)?;
-    }
-    replace_promoted_projection(
-        connection,
-        &baseline.project.id,
-        &baseline.project.promoted_decision_ids,
-    )?;
-    refresh_all_readiness(connection, &baseline.project.id)?;
-    Ok(())
-}
-
-fn readiness_scope(connection: &Connection, project_id: &Id, task_id: Id) -> StoreResult<Vec<Id>> {
-    let mut ids = vec![task_id];
-    let mut statement = connection.prepare(
-        "SELECT task_id FROM task_dependencies WHERE project_id=?1 AND depends_on_task_id=?2 ORDER BY task_id",
-    )?;
-    ids.extend(
-        statement
-            .query_map(params![project_id, task_id], |row| row.get::<_, Id>(0))?
-            .collect::<rusqlite::Result<Vec<_>>>()?,
-    );
-    Ok(ids)
-}
-
-fn refresh_readiness(connection: &Connection, project_id: &Id, task_ids: &[Id]) -> StoreResult<()> {
-    for &task_id in task_ids {
-        let ready: bool = connection.query_row(
-            "SELECT EXISTS(SELECT 1 FROM tasks t WHERE t.id=?1 AND t.project_id=?2 AND t.kind='one_time' AND t.status='todo' AND NOT EXISTS(SELECT 1 FROM task_dependencies d JOIN tasks dependency ON dependency.id=d.depends_on_task_id AND dependency.project_id=d.project_id WHERE d.task_id=t.id AND d.project_id=t.project_id AND dependency.status!='done'))",
-            params![task_id, project_id],
-            |row| row.get(0),
-        )?;
-        connection.execute(
-            "INSERT INTO task_readiness (project_id, task_id, ready_to_start) VALUES (?1, ?2, ?3) ON CONFLICT(project_id, task_id) DO UPDATE SET ready_to_start=excluded.ready_to_start",
-            params![project_id, task_id, ready],
-        )?;
-    }
-    Ok(())
-}
-
-fn refresh_all_readiness(connection: &Connection, project_id: &Id) -> StoreResult<()> {
-    connection.execute(
-        "INSERT INTO task_readiness (project_id, task_id, ready_to_start) SELECT t.project_id, t.id, CASE WHEN t.kind='one_time' AND t.status='todo' AND NOT EXISTS(SELECT 1 FROM task_dependencies d JOIN tasks dependency ON dependency.id=d.depends_on_task_id AND dependency.project_id=d.project_id WHERE d.task_id=t.id AND d.project_id=t.project_id AND dependency.status!='done') THEN 1 ELSE 0 END FROM tasks t WHERE t.project_id=?1 ON CONFLICT(project_id, task_id) DO UPDATE SET ready_to_start=excluded.ready_to_start",
-        [project_id],
-    )?;
-    Ok(())
-}
-
-fn read_v17(connection: &Connection) -> StoreResult<Vec<ProjectBaseline>> {
-    let unsupported_dependencies: bool = connection.query_row(
-        "SELECT EXISTS(SELECT 1 FROM task_dependencies WHERE kind != 'before_start')",
-        [],
-        |row| row.get(0),
-    )?;
-    if unsupported_dependencies {
-        return invalid(
-            "cannot import unsupported v17 task dependencies; only start prerequisites are supported",
-        );
-    }
-    let projects = {
-        let mut statement = connection.prepare("SELECT * FROM projects ORDER BY id")?;
-        statement
-            .query_map([], map_project)?
-            .collect::<rusqlite::Result<Vec<_>>>()?
-    };
-    let mut baselines = Vec::new();
-    for project in projects {
-        let topics = project_topics(connection, &project.id)?
-            .into_iter()
-            .map(|topic| TopicAllocation {
-                id: topic.id,
-                name: topic.name,
-            })
-            .collect();
-        let tasks = {
-            let mut statement =
-                connection.prepare("SELECT id FROM tasks WHERE project_id=?1 ORDER BY id")?;
-            let ids = statement
-                .query_map([&project.id], |row| row.get::<_, Id>(0))?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            ids.into_iter()
-                .map(|id| task_by_id(connection, &project.id, id).map(|task| task_snapshot(&task)))
-                .collect::<StoreResult<Vec<_>>>()?
-        };
-        let sources = {
-            let mut statement =
-                connection.prepare("SELECT id FROM sources WHERE project_id=?1 ORDER BY id")?;
-            let ids = statement
-                .query_map([&project.id], |row| row.get::<_, Id>(0))?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            ids.into_iter()
-                .map(|id| {
-                    source_by_id(connection, &project.id, id).map(|source| source_snapshot(&source))
-                })
-                .collect::<StoreResult<Vec<_>>>()?
-        };
-        let mut decisions = {
-            let mut statement = connection.prepare(
-                "SELECT id, project_id, statement, rationale, alternatives_rejected, supersedes_id, created_at FROM decisions WHERE project_id=?1 ORDER BY id",
-            )?;
-            statement
-                .query_map([&project.id], |row| {
-                    Ok(DecisionSnapshot {
-                        id: row.get(0)?,
-                        project_id: row.get(1)?,
-                        statement: row.get(2)?,
-                        rationale: row.get(3)?,
-                        alternatives_rejected: row.get(4)?,
-                        supersedes_id: row.get(5)?,
-                        created_at: row.get(6)?,
-                        topics: vec![],
-                    })
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?
-        };
-        for decision in &mut decisions {
-            decision.topics = record_topics(connection, &project.id, "decision", decision.id)?
-                .into_iter()
-                .map(|topic| TopicAllocation {
-                    id: topic.id,
-                    name: topic.name,
-                })
-                .collect();
-        }
-        let comments = {
-            let mut statement = connection
-                .prepare("SELECT id, task_id FROM task_comments WHERE project_id=?1 ORDER BY id")?;
-            let rows = statement
-                .query_map([&project.id], |row| {
-                    Ok((row.get::<_, Id>(0)?, row.get::<_, Id>(1)?))
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            rows.into_iter()
-                .map(|(id, task_id)| {
-                    let comment = task_comment_by_id(connection, &project.id, task_id, id)?;
-                    Ok(CommentSnapshot {
-                        id: comment.id,
-                        project_id: comment.project_id,
-                        task_id: comment.task_id,
-                        task_revision: comment.task_revision,
-                        body: comment.body,
-                        reply_to_comment_id: comment.reply_to_comment_id,
-                        outcome: comment
-                            .execution_result
-                            .as_ref()
-                            .map(|result| result.outcome),
-                        recorded_at: comment.recorded_at,
-                        output_source_ids: comment
-                            .execution_result
-                            .map(|result| result.output_source_ids)
-                            .unwrap_or_default(),
-                    })
-                })
-                .collect::<StoreResult<Vec<_>>>()?
-        };
-        baselines.push(ProjectBaseline {
-            project: ProjectSnapshot {
-                id: project.id,
-                name: project.name,
-                description: project.description,
-                promoted_decision_ids: project_promoted_decision_ids(connection, &project.id)?,
-                revision: project.revision,
-                created_at: project.created_at,
-                updated_at: project.updated_at,
-            },
-            topics,
-            tasks,
-            sources,
-            decisions,
-            comments,
-        });
-    }
-    Ok(baselines)
-}
-
-fn dump_state(connection: &Connection) -> StoreResult<Value> {
-    let tables = [
-        (
-            "projects",
-            "SELECT id, name, description, revision, created_at, updated_at FROM projects ORDER BY id",
-        ),
-        (
-            "topics",
-            "SELECT id, project_id, name, name_key FROM topics ORDER BY id",
-        ),
-        (
-            "tasks",
-            "SELECT id, project_id, parent_task_id, kind, priority, trigger_event, title, problem_or_goal, design, acceptance_criteria, alternatives_rejected, status, progress, revision, created_at, updated_at FROM tasks ORDER BY id",
-        ),
-        (
-            "sources",
-            "SELECT id, project_id, name, description, content, locator, context_policy, action, revision, created_at, updated_at FROM sources ORDER BY id",
-        ),
-        (
-            "decisions",
-            "SELECT id, project_id, statement, rationale, alternatives_rejected, supersedes_id, created_at FROM decisions ORDER BY id",
-        ),
-        (
-            "project_promoted_decisions",
-            "SELECT project_id, decision_id, current_decision_id, position FROM project_promoted_decisions ORDER BY project_id, position",
-        ),
-        (
-            "task_topics",
-            "SELECT project_id, task_id, topic_id FROM task_topics ORDER BY task_id, topic_id",
-        ),
-        (
-            "source_topics",
-            "SELECT project_id, source_id, topic_id FROM source_topics ORDER BY source_id, topic_id",
-        ),
-        (
-            "decision_topics",
-            "SELECT project_id, decision_id, topic_id FROM decision_topics ORDER BY decision_id, topic_id",
-        ),
-        (
-            "task_context_sources",
-            "SELECT project_id, task_id, source_id FROM task_context_sources ORDER BY task_id, source_id",
-        ),
-        (
-            "task_dependencies",
-            "SELECT project_id, task_id, depends_on_task_id FROM task_dependencies ORDER BY task_id, depends_on_task_id",
-        ),
-        (
-            "task_comments",
-            "SELECT id, project_id, task_id, task_revision, body, reply_to_comment_id, outcome, recorded_at FROM task_comments ORDER BY id",
-        ),
-        (
-            "task_comment_sources",
-            "SELECT project_id, comment_id, source_id FROM task_comment_sources ORDER BY comment_id, source_id",
-        ),
-        (
-            "task_readiness",
-            "SELECT project_id, task_id, ready_to_start FROM task_readiness ORDER BY task_id",
-        ),
-    ];
-    let mut state = serde_json::Map::new();
-    for (name, sql) in tables {
-        state.insert(name.to_owned(), dump_table(connection, sql)?);
-    }
-    Ok(Value::Object(state))
-}
-
-fn dump_table(connection: &Connection, sql: &str) -> StoreResult<Value> {
-    let mut statement = connection.prepare(sql)?;
-    let columns = statement
-        .column_names()
-        .iter()
-        .map(|column| column.to_string())
-        .collect::<Vec<_>>();
-    let rows = statement.query_map([], |row| {
-        let mut values = serde_json::Map::new();
-        for (index, column) in columns.iter().enumerate() {
-            let value = match row.get_ref(index)? {
-                ValueRef::Null => Value::Null,
-                ValueRef::Integer(value) => json!(value),
-                ValueRef::Real(value) => json!(value),
-                ValueRef::Text(value) => json!(String::from_utf8_lossy(value)),
-                ValueRef::Blob(value) => json!(value),
-            };
-            values.insert(column.clone(), value);
-        }
-        Ok(Value::Object(values))
-    })?;
-    Ok(Value::Array(rows.collect::<rusqlite::Result<Vec<_>>>()?))
 }
 
 fn invalid<T>(message: impl Into<String>) -> StoreResult<T> {
@@ -2184,7 +1506,6 @@ fn apply_required_text(
     old_value: Option<&str>,
     new_value: Option<&str>,
     field: &str,
-    edits: &mut Vec<AppliedTextEdit>,
 ) -> StoreResult<()> {
     if old_text.is_some() || new_text.is_some() {
         if old_value.is_some() || new_value.is_some() {
@@ -2192,13 +1513,12 @@ fn apply_required_text(
                 "{field} snippet mode cannot include old_value or new_value"
             ));
         }
-        edits.push(apply_snippet(
+        return apply_snippet(
             value,
             required_text(old_text, &format!("{field} old_text"))?,
             required_text(new_text, &format!("{field} new_text"))?,
             field,
-        )?);
-        return Ok(());
+        );
     }
     let new_value = new_value
         .ok_or_else(|| StoreError::Validation(format!("{field} replacement requires new_value")))?;
@@ -2217,7 +1537,6 @@ fn apply_nullable_text(
     old_value: Option<Option<&str>>,
     new_value: Option<Option<&str>>,
     field: &str,
-    edits: &mut Vec<AppliedTextEdit>,
 ) -> StoreResult<()> {
     if old_text.is_some() || new_text.is_some() {
         if old_value.is_some() || new_value.is_some() {
@@ -2230,13 +1549,12 @@ fn apply_nullable_text(
                 "{field} snippet edit requires existing text; use a typed replacement"
             ))
         })?;
-        edits.push(apply_snippet(
+        return apply_snippet(
             current,
             required_text(old_text, &format!("{field} old_text"))?,
             required_text(new_text, &format!("{field} new_text"))?,
             field,
-        )?);
-        return Ok(());
+        );
     }
     let new_value = new_value
         .ok_or_else(|| StoreError::Validation(format!("{field} replacement requires new_value")))?;
@@ -2252,7 +1570,7 @@ fn apply_snippet(
     old_text: &str,
     new_text: &str,
     field: &str,
-) -> StoreResult<AppliedTextEdit> {
+) -> StoreResult<()> {
     if old_text.is_empty() {
         return invalid(format!("{field} edit old_text must not be empty"));
     }
@@ -2267,15 +1585,8 @@ fn apply_snippet(
             "{field} edit old_text matches more than once; include more context"
         ));
     }
-    let edit = AppliedTextEdit {
-        field: field.to_owned(),
-        start,
-        end: start + old_text.len(),
-        old_text: old_text.to_owned(),
-        new_text: new_text.to_owned(),
-    };
-    value.replace_range(edit.start..edit.end, new_text);
-    Ok(edit)
+    value.replace_range(start..start + old_text.len(), new_text);
+    Ok(())
 }
 
 fn sorted_ids(ids: &[Id]) -> Vec<Id> {
@@ -2286,7 +1597,7 @@ fn sorted_ids(ids: &[Id]) -> Vec<Id> {
         .collect()
 }
 
-fn same_topic_names(topics: &[TopicAllocation], names: &[String]) -> bool {
+fn same_topic_names(topics: &[Topic], names: &[String]) -> bool {
     let current = topics
         .iter()
         .map(|topic| topic.name.to_lowercase())
@@ -2463,8 +1774,7 @@ fn resolve_promoted_decisions(
     Ok(anchors)
 }
 
-/// Materialize the ordered promotion anchors and each chain's current end.
-fn replace_promoted_projection(
+fn replace_promoted_decisions(
     connection: &Connection,
     project_id: &Id,
     anchors: &[Id],
@@ -2474,10 +1784,9 @@ fn replace_promoted_projection(
         [project_id],
     )?;
     for (position, &anchor) in anchors.iter().enumerate() {
-        let current = current_decision_id(connection, project_id, anchor)?;
         connection.execute(
-            "INSERT INTO project_promoted_decisions (project_id, decision_id, current_decision_id, position) VALUES (?1, ?2, ?3, ?4)",
-            params![project_id, anchor, current, position as i64],
+            "INSERT INTO project_promoted_decisions (project_id, decision_id, position) VALUES (?1, ?2, ?3)",
+            params![project_id, anchor, position as i64],
         )?;
     }
     Ok(())
@@ -2487,18 +1796,23 @@ fn promoted_decisions(
     connection: &Connection,
     project: &Project,
 ) -> StoreResult<Vec<PromotedDecision>> {
-    let mut statement = connection.prepare(
-        "SELECT reference.decision_id, reference.current_decision_id, decision.statement FROM project_promoted_decisions reference JOIN decisions decision ON decision.id=reference.current_decision_id AND decision.project_id=reference.project_id WHERE reference.project_id=?1 ORDER BY reference.position",
-    )?;
-    Ok(statement
-        .query_map([&project.id], |row| {
+    project
+        .promoted_decision_ids
+        .iter()
+        .map(|&reference_id| {
+            let id = current_decision_id(connection, &project.id, reference_id)?;
+            let statement = connection.query_row(
+                "SELECT statement FROM decisions WHERE project_id=?1 AND id=?2",
+                params![project.id, id],
+                |row| row.get(0),
+            )?;
             Ok(PromotedDecision {
-                reference_id: row.get(0)?,
-                id: row.get(1)?,
-                statement: row.get(2)?,
+                reference_id,
+                id,
+                statement,
             })
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+        .collect()
 }
 
 // Both identifiers come only from this internal whitelist, never from tool input.
@@ -2524,50 +1838,46 @@ fn record_topics(
         .collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
-/// Resolve names to stable allocations without mutating projections. Missing topics
-/// receive a new identity here; the projector inserts them with the same event.
+/// Resolve or create project-local topics inside the caller's write transaction.
 fn resolve_topics(
     connection: &Connection,
     project_id: &Id,
     names: &[String],
-) -> StoreResult<Vec<TopicAllocation>> {
+) -> StoreResult<Vec<Topic>> {
     let mut seen = BTreeSet::new();
-    let mut allocations = Vec::new();
+    let mut topics = Vec::new();
     for name in names {
         let name = topic_name(name)?;
         let key = name.to_lowercase();
         if !seen.insert(key.clone()) {
             continue;
         }
-        let existing: Option<Id> = connection
+        let existing = connection
             .query_row(
-                "SELECT id FROM topics WHERE project_id=?1 AND name_key=?2",
+                "SELECT id, project_id, name FROM topics WHERE project_id=?1 AND name_key=?2",
                 params![project_id, key],
-                |row| row.get(0),
+                map_topic,
             )
             .optional()?;
-        let id = match existing {
-            Some(id) => id,
-            None => new_id(connection)?,
+        let topic = match existing {
+            Some(topic) => topic,
+            None => {
+                let id = new_id(connection)?;
+                connection.execute(
+                    "INSERT INTO topics (id, project_id, name, name_key) VALUES (?1, ?2, ?3, ?4)",
+                    params![id, project_id, name, key],
+                )?;
+                Topic {
+                    id,
+                    project_id: *project_id,
+                    name,
+                }
+            }
         };
-        allocations.push(TopicAllocation { id, name });
+        topics.push(topic);
     }
-    Ok(allocations)
-}
-
-fn upsert_topic_allocations(
-    connection: &Connection,
-    project_id: &Id,
-    allocations: &[TopicAllocation],
-) -> StoreResult<()> {
-    for allocation in allocations {
-        let key = topic_name(&allocation.name)?.to_lowercase();
-        connection.execute(
-            "INSERT INTO topics (id, project_id, name, name_key) VALUES (?1, ?2, ?3, ?4) ON CONFLICT(project_id, name_key) DO NOTHING",
-            params![allocation.id, project_id, allocation.name, key],
-        )?;
-    }
-    Ok(())
+    topics.sort_unstable_by_key(|topic| topic.id);
+    Ok(topics)
 }
 
 fn replace_topic_memberships(
@@ -2575,17 +1885,17 @@ fn replace_topic_memberships(
     project_id: &Id,
     entity: &str,
     id: Id,
-    allocations: &[TopicAllocation],
+    topics: &[Topic],
 ) -> StoreResult<()> {
     let (table, column) = topic_relation(entity);
     connection.execute(
         &format!("DELETE FROM {table} WHERE project_id=?1 AND {column}=?2"),
         params![project_id, id],
     )?;
-    for allocation in allocations {
+    for topic in topics {
         connection.execute(
             &format!("INSERT INTO {table} (project_id, {column}, topic_id) VALUES (?1, ?2, ?3)"),
-            params![project_id, id, allocation.id],
+            params![project_id, id, topic.id],
         )?;
     }
     Ok(())
@@ -2776,78 +2086,12 @@ fn task_by_id(connection: &Connection, project_id: &Id, id: Id) -> StoreResult<T
     Ok(task)
 }
 
-fn task_snapshot(task: &Task) -> TaskSnapshot {
-    TaskSnapshot {
-        id: task.id,
-        project_id: task.project_id,
-        parent_task_id: task.parent_task_id,
-        kind: task.kind,
-        priority: task.priority,
-        trigger_event: task.trigger_event.clone(),
-        title: task.title.clone(),
-        problem_or_goal: task.problem_or_goal.clone(),
-        design: task.design.clone(),
-        acceptance_criteria: task.acceptance_criteria.clone(),
-        alternatives_rejected: task.alternatives_rejected.clone(),
-        status: task.status,
-        progress: task.progress.clone(),
-        revision: task.revision,
-        created_at: task.created_at.clone(),
-        updated_at: task.updated_at.clone(),
-        topics: task
-            .topics
-            .iter()
-            .map(|topic| TopicAllocation {
-                id: topic.id,
-                name: topic.name.clone(),
-            })
-            .collect(),
-        context_source_ids: task.context_source_ids.clone(),
-        prerequisite_task_ids: task.prerequisite_task_ids.clone(),
-    }
-}
-
-fn source_snapshot(source: &Source) -> SourceSnapshot {
-    SourceSnapshot {
-        id: source.id,
-        project_id: source.project_id,
-        name: source.name.clone(),
-        description: source.description.clone(),
-        content: source.content.clone(),
-        locator: source.locator.clone(),
-        context_policy: source.context_policy,
-        action: source.action.clone(),
-        revision: source.revision,
-        created_at: source.created_at.clone(),
-        updated_at: source.updated_at.clone(),
-        topics: source
-            .topics
-            .iter()
-            .map(|topic| TopicAllocation {
-                id: topic.id,
-                name: topic.name.clone(),
-            })
-            .collect(),
-    }
-}
-
 fn dependency_state(connection: &Connection, task: &Task) -> StoreResult<DependencyState> {
     let sql = "SELECT d.depends_on_task_id FROM task_dependencies d JOIN tasks t ON d.depends_on_task_id=t.id WHERE d.task_id=?1 AND d.project_id=?2 AND t.project_id=?2 AND t.status!='done' ORDER BY d.depends_on_task_id";
     let unmet_prerequisite_task_ids = linked_ids(connection, &task.project_id, sql, task.id)?;
-    // Read the materialized projection; compute only if an older write predates it.
-    let ready_to_start = connection
-        .query_row(
-            "SELECT ready_to_start FROM task_readiness WHERE project_id=?1 AND task_id=?2",
-            params![task.project_id, task.id],
-            |row| row.get::<_, i64>(0),
-        )
-        .optional()?
-        .map(|ready| ready != 0)
-        .unwrap_or_else(|| {
-            task.kind == TaskKind::OneTime
-                && task.status == TaskStatus::Todo
-                && unmet_prerequisite_task_ids.is_empty()
-        });
+    let ready_to_start = task.kind == TaskKind::OneTime
+        && task.status == TaskStatus::Todo
+        && unmet_prerequisite_task_ids.is_empty();
     Ok(DependencyState {
         ready_to_start,
         unmet_prerequisite_task_ids,

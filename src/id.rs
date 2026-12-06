@@ -87,13 +87,9 @@ impl FromSql for Id {
 /// SQLite has no built-in UUIDv7 generator, so every entity uses this one function.
 /// Compare against persisted identities to preserve append order across processes,
 /// restarts and clock regressions, including multiple writes in one millisecond.
+/// Insert the corresponding entity before allocating another identity.
 pub(crate) fn new_id(connection: &Connection) -> rusqlite::Result<Id> {
     let candidate = Id(uuid::Uuid::now_v7());
-    // One event may allocate an entity and topic identities before any row exists.
-    // Track those candidates per connection so one transaction cannot reuse an ID.
-    connection.execute_batch(
-        "CREATE TEMP TABLE IF NOT EXISTS reserved_ids (id TEXT PRIMARY KEY NOT NULL)",
-    )?;
     let previous: Option<Id> = connection.query_row(
         "SELECT max(id) FROM (
             SELECT max(id) AS id FROM projects
@@ -102,8 +98,6 @@ pub(crate) fn new_id(connection: &Connection) -> rusqlite::Result<Id> {
             UNION ALL SELECT max(id) FROM sources
             UNION ALL SELECT max(id) FROM decisions
             UNION ALL SELECT max(id) FROM task_comments
-            UNION ALL SELECT max(id) FROM events
-            UNION ALL SELECT max(id) FROM reserved_ids
         )",
         [],
         |row| row.get(0),
@@ -137,9 +131,5 @@ pub(crate) fn new_id(connection: &Connection) -> rusqlite::Result<Id> {
             ))
         }
     };
-    connection.execute(
-        "INSERT INTO reserved_ids (id) VALUES (?1)",
-        [id.to_string()],
-    )?;
     Ok(id)
 }

@@ -187,7 +187,7 @@ pub struct Task {
     pub progress: Option<String>,
     pub context_source_ids: Vec<Id>,
     pub prerequisite_task_ids: Vec<Id>,
-    /// Task version, advanced only by update_task; comments retain their targeted version.
+    /// Task version, advanced only by write_task updates. Comments retain their targeted version.
     pub revision: i64,
     pub created_at: String,
     pub updated_at: String,
@@ -393,6 +393,16 @@ pub struct GetContext {
     pub project_id: Id,
     /// Omit or pass null for project-only context; an ID adds that task's context.
     pub task_id: Option<Id>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GetTaskRevision {
+    pub project_id: Id,
+    pub task_id: Id,
+    /// Exact task revision, such as the task_revision on a comment.
+    #[schemars(range(min = 1))]
+    pub revision: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]

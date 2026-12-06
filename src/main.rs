@@ -10,7 +10,9 @@ use dictum_mcp::{
 };
 use rmcp::{ServiceExt, transport::stdio};
 
-const USAGE: &str = "Usage: dictum-mcp\n       dictum-mcp dashboard [--port PORT]\n       dictum-mcp rebuild [--database PATH]\n       dictum-mcp import-v17 --source PATH --destination PATH\n       dictum-mcp watch-task --database PATH --project-id ID --task-id ID [--after-comment-id ID|start]\n\nWith no arguments, serve MCP over stdio using DICTUM_DATABASE.\nDashboard serves the read-only localhost UI on 127.0.0.1 (default port 3000; 0 selects a free port) using the same database.\nRebuild replays the internal event log into empty projections atomically; a failure leaves the database usable.\nImport-v17 writes a versioned baseline into a new file, preserves the read-only source, and verifies rebuild equality.\nWatch-task opens an existing database read-only and streams flushed JSON notices for one task every two seconds; --after-comment-id surfaces comments after a cursor at attach, or use start for all comments.\nOnly the current schema is supported; other versions are rejected without modification.";
+mod migrate_v19;
+
+const USAGE: &str = "Usage: dictum-mcp\n       dictum-mcp dashboard [--port PORT]\n       dictum-mcp migrate-v19 --source PATH --destination PATH\n       dictum-mcp watch-task --database PATH --project-id ID --task-id ID [--after-comment-id ID|start]\n\nWith no arguments, serve MCP over stdio using DICTUM_DATABASE.\nDashboard serves the localhost UI on 127.0.0.1 (default port 3000; 0 selects a free port) using the same database.\nMigrate-v19 copies current records and available task revisions into a new database, preserving the source.\nWatch-task opens an existing database read-only and streams flushed JSON notices for one task every two seconds; --after-comment-id surfaces comments after a cursor at attach, or use start for all comments.\nNormal use requires the current schema.";
 
 fn database_path() -> PathBuf {
     env::var_os("DICTUM_DATABASE")
@@ -26,8 +28,7 @@ async fn main() -> Result<()> {
     }
     match arguments[0].to_str() {
         Some("dashboard") => run_dashboard(&arguments[1..]).await,
-        Some("rebuild") => run_rebuild(&arguments[1..]),
-        Some("import-v17") => run_import(&arguments[1..]),
+        Some("migrate-v19") => run_migration(&arguments[1..]),
         Some("watch-task") => run_watch(&arguments[1..]),
         Some("--help" | "-h") => {
             println!("{USAGE}");
@@ -116,33 +117,7 @@ fn run_watch(arguments: &[OsString]) -> Result<()> {
         .with_context(|| format!("watch-task failed for {}", database.display()))
 }
 
-fn run_rebuild(arguments: &[OsString]) -> Result<()> {
-    let mut database = None;
-    let mut arguments = arguments.iter();
-    while let Some(flag) = arguments.next() {
-        if matches!(flag.to_str(), Some("--help" | "-h")) {
-            println!("{USAGE}");
-            return Ok(());
-        }
-        if flag.to_str() != Some("--database") {
-            bail!("unknown rebuild option {}; {USAGE}", flag.to_string_lossy());
-        }
-        if database.is_some() {
-            bail!("rebuild --database was supplied more than once");
-        }
-        database = Some(path_option("rebuild --database", arguments.next())?);
-    }
-    let database = database.unwrap_or_else(database_path);
-    let store = Store::open(&database)
-        .with_context(|| format!("failed to open database at {}", database.display()))?;
-    store
-        .rebuild()
-        .with_context(|| format!("failed to rebuild {}", database.display()))?;
-    eprintln!("dictum-mcp: rebuilt {}", database.display());
-    Ok(())
-}
-
-fn run_import(arguments: &[OsString]) -> Result<()> {
+fn run_migration(arguments: &[OsString]) -> Result<()> {
     let mut source = None;
     let mut destination = None;
     let mut arguments = arguments.iter();
@@ -152,35 +127,33 @@ fn run_import(arguments: &[OsString]) -> Result<()> {
                 println!("{USAGE}");
                 return Ok(());
             }
-            Some("--source") => {
-                if source.is_some() {
-                    bail!("import-v17 --source was supplied more than once");
-                }
-                source = Some(path_option("import-v17 --source", arguments.next())?);
+            Some("--source") if source.is_none() => {
+                source = Some(path_option("migrate-v19 --source", arguments.next())?);
             }
-            Some("--destination") => {
-                if destination.is_some() {
-                    bail!("import-v17 --destination was supplied more than once");
-                }
-                destination = Some(path_option("import-v17 --destination", arguments.next())?);
+            Some("--destination") if destination.is_none() => {
+                destination = Some(path_option("migrate-v19 --destination", arguments.next())?);
             }
+            Some("--source" | "--destination") => bail!(
+                "migrate-v19 {} was supplied more than once",
+                flag.to_string_lossy()
+            ),
             _ => bail!(
-                "unknown import-v17 option {}; {USAGE}",
+                "unknown migrate-v19 option {}; {USAGE}",
                 flag.to_string_lossy()
             ),
         }
     }
-    let source = source.context("import-v17 requires --source")?;
-    let destination = destination.context("import-v17 requires --destination")?;
-    Store::import_v17(&source, &destination).with_context(|| {
+    let source = source.context("migrate-v19 requires --source")?;
+    let destination = destination.context("migrate-v19 requires --destination")?;
+    migrate_v19::run(&source, &destination).with_context(|| {
         format!(
-            "failed to import {} into {}",
+            "failed to migrate {} into {}",
             source.display(),
             destination.display()
         )
     })?;
     eprintln!(
-        "dictum-mcp: imported {} into {}",
+        "dictum-mcp: migrated {} into {}",
         source.display(),
         destination.display()
     );

@@ -181,6 +181,7 @@ async fn workflow(discover: bool) -> Result<()> {
         vec![
             "get_context",
             "get_source",
+            "get_task_revision",
             "list_decisions",
             "list_projects",
             "list_sources",
@@ -245,6 +246,19 @@ async fn workflow(discover: bool) -> Result<()> {
         context_tool.input_schema["properties"]
             .get("task_id")
             .is_some()
+    );
+    let revision_tool = tools
+        .iter()
+        .find(|tool| tool.name == "get_task_revision")
+        .unwrap();
+    let required = revision_tool.input_schema["required"].as_array().unwrap();
+    assert_eq!(required.len(), 3);
+    for field in ["project_id", "task_id", "revision"] {
+        assert!(required.contains(&json!(field)));
+    }
+    assert_eq!(
+        revision_tool.input_schema["properties"]["revision"]["minimum"].as_f64(),
+        Some(1.0)
     );
 
     for (name, update_id) in [
@@ -416,7 +430,7 @@ async fn workflow(discover: bool) -> Result<()> {
     let project_id = project["id"].as_str().unwrap().to_owned();
     let connection = rusqlite::Connection::open(&database)?;
     let version: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-    assert_eq!(version, 19);
+    assert_eq!(version, 20);
     let tables = connection
         .prepare("SELECT name FROM sqlite_schema WHERE type = 'table' ORDER BY name")?
         .query_map([], |row| row.get::<_, String>(0))?
@@ -426,7 +440,6 @@ async fn workflow(discover: bool) -> Result<()> {
         [
             "decision_topics",
             "decisions",
-            "events",
             "project_promoted_decisions",
             "projects",
             "source_topics",
@@ -435,42 +448,25 @@ async fn workflow(discover: bool) -> Result<()> {
             "task_comments",
             "task_context_sources",
             "task_dependencies",
-            "task_readiness",
+            "task_revisions",
             "task_topics",
             "tasks",
             "topics",
         ]
     );
-    let event_columns = connection
-        .prepare("SELECT name FROM pragma_table_info('events') ORDER BY cid")?
+    let revision_columns = connection
+        .prepare("SELECT name FROM pragma_table_info('task_revisions') ORDER BY cid")?
         .query_map([], |row| row.get::<_, String>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     assert_eq!(
-        event_columns,
-        [
-            "id",
-            "project_id",
-            "entity_type",
-            "entity_id",
-            "event_type",
-            "event_version",
-            "payload",
-            "recorded_at",
-        ]
+        revision_columns,
+        ["project_id", "task_id", "revision", "snapshot"]
     );
     let promoted_columns = connection
         .prepare("SELECT name FROM pragma_table_info('project_promoted_decisions') ORDER BY cid")?
         .query_map([], |row| row.get::<_, String>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    assert_eq!(
-        promoted_columns,
-        [
-            "project_id",
-            "decision_id",
-            "current_decision_id",
-            "position"
-        ]
-    );
+    assert_eq!(promoted_columns, ["project_id", "decision_id", "position"]);
     let source_columns = connection
         .prepare("SELECT name FROM pragma_table_info('sources') ORDER BY cid")?
         .query_map([], |row| row.get::<_, String>(0))?
@@ -710,8 +706,8 @@ async fn workflow(discover: bool) -> Result<()> {
     ).await?;
     assert_eq!(rejected_start.is_error, Some(true));
 
-    let events_before: i64 = rusqlite::Connection::open(&database)?.query_row(
-        "SELECT count(*) FROM events",
+    let revisions_before: i64 = rusqlite::Connection::open(&database)?.query_row(
+        "SELECT count(*) FROM task_revisions",
         [],
         |row| row.get(0),
     )?;
@@ -737,12 +733,39 @@ async fn workflow(discover: bool) -> Result<()> {
             ),
         }
     }
-    let events_after: i64 = rusqlite::Connection::open(&database)?.query_row(
-        "SELECT count(*) FROM events",
+    for (name, update, invalid_change) in [
+        (
+            "write_project",
+            json!({"project_id": project_id, "expected_revision": project["revision"]}),
+            json!({"field": "description", "old_value": null, "new_value": "Reject a null guard."}),
+        ),
+        (
+            "write_task",
+            json!({"project_id": project_id, "task_id": task["id"], "expected_revision": task["revision"]}),
+            json!({"field": "priority", "old_value": null, "new_value": "low"}),
+        ),
+        (
+            "write_source",
+            json!({"project_id": project_id, "source_id": external["id"], "expected_revision": external["revision"]}),
+            json!({"field": "description", "old_text": "Recent", "new_text": "Current", "new_value": null}),
+        ),
+    ] {
+        let mut invalid = update.clone();
+        invalid["changes"] = json!([invalid_change]);
+        for invalid in [update, invalid] {
+            let result = raw(&client, name, json!({"command": {"update": invalid}})).await;
+            assert!(
+                !result.is_ok_and(|result| result.is_error != Some(true)),
+                "accepted an invalid {name} command"
+            );
+        }
+    }
+    let revisions_after: i64 = rusqlite::Connection::open(&database)?.query_row(
+        "SELECT count(*) FROM task_revisions",
         [],
         |row| row.get(0),
     )?;
-    assert_eq!(events_after, events_before);
+    assert_eq!(revisions_after, revisions_before);
     assert_eq!(
         scoped_call(
             &client,
